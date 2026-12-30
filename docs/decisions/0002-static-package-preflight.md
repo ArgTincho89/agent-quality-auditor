@@ -1,6 +1,6 @@
 # Decision 0002: Static package preflight boundary
 
-**Status:** Implemented as bounded Phase 1.1–1.2 slices · **Date:** 2026-12-30
+**Status:** Implemented as bounded Phase 1.1–1.3 slices · **Date:** 2026-12-30
 
 ## Decision
 
@@ -16,14 +16,30 @@ An uploaded manifest takes precedence over catalog JSON metadata. A check result
 
 Runtime adapters remain optional future work for behavior-specific tests, not a prerequisite for file-based audits. Any future invocation requires an explicit safe execution boundary, observable evidence, and a concrete test need.
 
+## Bounded credential-pattern scan (Phase 1.3)
+
+After integrity passes, the file-first audit also scans only recognized text artifacts. Recognition is explicit through text media types, selected kinds, and a bounded allowlist of Markdown, text, YAML, JSON, common source/config, and PEM extensions/basenames. The standard-library regex catalogue is versioned as `1.0`, limited to 1 MiB per artifact, and contains only:
+
+- Private-key PEM begin markers.
+- AWS `AKIA` / `ASIA` followed by 16 uppercase alphanumeric characters.
+- GitHub `gh[pousr]_` followed by 36 alphanumeric characters, or `github_pat_` followed by at least 20 alphanumeric/underscore characters.
+- Google `AIza` followed by 35 alphanumeric/underscore/hyphen characters.
+- Slack `xox[baprs]-` followed by at least 10 alphanumeric/hyphen characters.
+
+There is no generic password/token assignment pattern. A matching result is a failed check requiring attention, but it is explicitly an **unverified pattern match**, not proof of a valid or active credential. Evidence identifies detector IDs and artifact-relative line numbers only. Matched bytes, full lines, snippets, and secret values are never retained in run results, the database, exceptions, HTML reports, or standard output.
+
+Unknown types, binary/control data, invalid UTF-8, artifacts above 1 MiB, and artifacts whose integrity does not pass remain `not_assessed`. A clean scan means only that this catalogue did not match: it may miss secrets and may flag examples or placeholders. This is not exhaustive secret scanning. Future data-flow analysis or broader secret-scanner integrations need separate design. This check is entirely file-based and needs no runtime adapter.
+
 ## Safety and scope
 
 - This is a static, file-based package preflight, not behavioral agent evaluation or quality certification.
-- No code, skills, prompts, YAML, schemas as executable definitions, or tools are executed. Only the single explicitly recognized agent manifest may be parsed as data; tool schemas are parsed only as JSON structure and are not interpreted.
+- No code, skills, prompts, YAML, schemas as executable definitions, or tools are executed. Only the single explicitly recognized agent manifest may be parsed for profiling; tool schemas are parsed only as JSON structure and are not interpreted. Recognized text files may be read as data for the bounded pattern scan.
+- Pattern findings are heuristic and non-exhaustive; they do not establish credential validity. False positives, including placeholders and examples, are possible.
+- No raw matched values, source lines, or snippets are stored or emitted.
 - The run makes no external LLM, endpoint, or service calls.
 - The HTML report escapes stored/user-controlled values and shows ordered stages and result summaries; it is not a live dashboard.
 - This prototype has no worker queue or live background progress. A future adapter/execution slice must define its safety boundary before invoking an agent.
 
 ## Verification boundary
 
-The run API is protected by the existing local shared key and uses explicit Alembic migrations; application startup still does not create schema. Audit result JSON already supports the profile and check data, so Phase 1.2 required no schema migration. The local implementation and verification are recorded in the roadmap. PostgreSQL, CI, and runtime adapters are not included.
+The run API is protected by the existing local shared key and uses explicit Alembic migrations; application startup still does not create schema. Audit result JSON already supports profile and check evidence, so Phases 1.2 and 1.3 required no schema migration. The local implementation and exact verification are recorded in the roadmap. PostgreSQL, CI, and runtime adapters are not included.

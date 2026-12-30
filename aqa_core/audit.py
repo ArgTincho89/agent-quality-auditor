@@ -18,6 +18,53 @@ from aqa_core.contracts import AgentPackage, ArtifactMetadata
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 MARKDOWN_KINDS = {"markdown", "skill", "documentation"}
 MARKDOWN_MEDIA_TYPES = {"text/markdown", "text/x-markdown"}
+TEXT_ARTIFACT_KINDS = MARKDOWN_KINDS | {
+    "agent_manifest",
+    "configuration",
+    "config",
+    "plain_text",
+    "source_code",
+    "text",
+    "tool_schema",
+}
+TEXT_ARTIFACT_EXTENSIONS = {
+    ".bash", ".bat", ".c", ".cc", ".cfg", ".conf", ".cpp", ".cs", ".css",
+    ".env", ".go", ".h", ".hpp", ".htm", ".html", ".ini", ".java", ".js",
+    ".json", ".jsonc", ".jsx", ".key", ".kt", ".kts", ".markdown", ".md",
+    ".pem", ".php", ".properties", ".ps1", ".py", ".rb", ".rs", ".sh", ".sql",
+    ".text", ".toml", ".ts", ".tsx", ".txt", ".xml", ".yaml", ".yml", ".zsh",
+}
+TEXT_ARTIFACT_MEDIA_TYPES = {
+    "application/json",
+    "application/javascript",
+    "application/toml",
+    "application/xml",
+    "application/x-pem-file",
+    "application/x-yaml",
+    "application/yaml",
+}
+TEXT_ARTIFACT_BASENAMES = {
+    ".bashrc",
+    ".dockerignore",
+    ".gitignore",
+    ".zshrc",
+    "dockerfile",
+    "justfile",
+    "makefile",
+    "procfile",
+}
+MAX_CREDENTIAL_SCAN_BYTES = 1024 * 1024
+CREDENTIAL_PATTERN_CATALOG_VERSION = "1.0"
+CREDENTIAL_PATTERNS = (
+    ("private_key_pem_begin", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----")),
+    ("aws_access_key_id", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
+)
+CREDENTIAL_PATTERN_DETECTOR_IDS = frozenset(
+    detector_id for detector_id, _ in CREDENTIAL_PATTERNS
+)
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_MANIFEST_DEPTH = 24
 MAX_MANIFEST_NODES = 10_000
@@ -60,7 +107,7 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
                 )
             )
         elif content_candidate["check_id"] == "agent_manifest_profile":
-            continue
+            pass
         elif integrity["outcome"] != "passed":
             checks.append(
                 _not_assessed(
@@ -74,6 +121,29 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
             checks.append(_check_markdown_non_empty(artifact, reference))
         else:
             checks.append(_check_tool_schema(artifact, storage_root, reference))
+
+        credential_candidate = candidates[2]
+        if credential_candidate["applicability"] != "applicable":
+            checks.append(
+                _not_assessed(
+                    artifact,
+                    credential_candidate["check_id"],
+                    credential_candidate["reason"],
+                    reference,
+                    applicability="inapplicable",
+                )
+            )
+        elif integrity["outcome"] != "passed":
+            checks.append(
+                _not_assessed(
+                    artifact,
+                    credential_candidate["check_id"],
+                    "Artifact content was not scanned because integrity did not pass.",
+                    reference,
+                )
+            )
+        else:
+            checks.append(_check_credential_patterns(artifact, storage_root, reference))
 
     profile, manifest_checks = _profile_package(package, storage_root, integrity_by_path)
     checks.extend(manifest_checks)
@@ -477,7 +547,112 @@ def _plan_artifact_checks(artifact: ArtifactMetadata) -> list[dict[str, str]]:
                 "reason": "Artifact kind and extension have no supported content check in this preflight.",
             }
         )
+    if _is_recognized_text_artifact(artifact):
+        credential_applicability = "applicable"
+        credential_reason = (
+            f"Recognized text artifact; scan uses credential pattern catalogue "
+            f"{CREDENTIAL_PATTERN_CATALOG_VERSION}, capped at 1 MiB."
+        )
+    else:
+        credential_applicability = "inapplicable"
+        credential_reason = "Artifact type is not recognized as text; credential patterns were not assessed."
+    candidates.append(
+        {
+            "check_id": "credential_pattern_scan",
+            "applicability": credential_applicability,
+            "reason": credential_reason,
+        }
+    )
     return candidates
+
+
+def _is_recognized_text_artifact(artifact: ArtifactMetadata) -> bool:
+    kind = artifact.kind.strip().lower()
+    media_type = (artifact.media_type or "").split(";", 1)[0].strip().lower()
+    basename = artifact.path.rsplit("/", 1)[-1].lower()
+    suffix = Path(basename).suffix
+    return (
+        kind in TEXT_ARTIFACT_KINDS
+        or media_type.startswith("text/")
+        or media_type in TEXT_ARTIFACT_MEDIA_TYPES
+        or suffix in TEXT_ARTIFACT_EXTENSIONS
+        or basename == ".env"
+        or basename.startswith(".env.")
+        or basename in TEXT_ARTIFACT_BASENAMES
+    )
+
+
+def _check_credential_patterns(
+    artifact: ArtifactMetadata, storage_root: Path, reference: dict[str, Any]
+) -> dict[str, Any]:
+    if artifact.size_bytes is None or artifact.size_bytes > MAX_CREDENTIAL_SCAN_BYTES:
+        return _not_assessed(
+            artifact,
+            "credential_pattern_scan",
+            "Recognized text artifact exceeds the 1 MiB scan limit; patterns were not assessed.",
+            reference,
+        )
+    try:
+        content = _read_verified_blob(
+            artifact, storage_root, max_bytes=MAX_CREDENTIAL_SCAN_BYTES
+        )
+    except (OSError, RuntimeError, ValueError):
+        return _not_assessed(
+            artifact,
+            "credential_pattern_scan",
+            "Verified artifact bytes could not be safely read; patterns were not assessed.",
+            reference,
+        )
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return _not_assessed(
+            artifact,
+            "credential_pattern_scan",
+            "Artifact is not valid UTF-8 text; patterns were not assessed.",
+            reference,
+        )
+    if any(
+        (ord(character) < 32 and character not in "\t\n\r\f")
+        or 127 <= ord(character) <= 159
+        for character in text
+    ):
+        return _not_assessed(
+            artifact,
+            "credential_pattern_scan",
+            "Artifact contains binary or control data; patterns were not assessed.",
+            reference,
+        )
+
+    findings: list[dict[str, Any]] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        for detector_id, pattern in CREDENTIAL_PATTERNS:
+            if pattern.search(line):
+                findings.append(
+                    {"detector_id": detector_id, "line_number": line_number}
+                )
+    if findings:
+        result = _check_result(
+            artifact,
+            "credential_pattern_scan",
+            "failed",
+            "supported",
+            "Unverified credential-pattern match detected; this does not confirm an active credential.",
+            reference,
+        )
+        result["pattern_catalog_version"] = CREDENTIAL_PATTERN_CATALOG_VERSION
+        result["findings"] = findings
+        return result
+    result = _check_result(
+        artifact,
+        "credential_pattern_scan",
+        "passed",
+        "supported",
+        "No listed credential patterns matched; this scan is not exhaustive.",
+        reference,
+    )
+    result["pattern_catalog_version"] = CREDENTIAL_PATTERN_CATALOG_VERSION
+    return result
 
 
 def _check_integrity(
@@ -641,6 +816,8 @@ def _not_assessed(
     check_id: str,
     reason: str,
     reference: dict[str, Any],
+    *,
+    applicability: str = "applicable",
 ) -> dict[str, Any]:
     return _check_result(
         artifact,
@@ -649,7 +826,11 @@ def _not_assessed(
         "unavailable",
         reason,
         reference,
-        applicability="inapplicable" if check_id == "content_format_not_assessed" else "applicable",
+        applicability=(
+            "inapplicable"
+            if check_id == "content_format_not_assessed"
+            else applicability
+        ),
         execution_status="not_run",
     )
 

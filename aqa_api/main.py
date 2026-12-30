@@ -21,7 +21,7 @@ from aqa_core.artifact_ingestion import (
     default_storage_root,
     ingest_zip,
 )
-from aqa_core.audit import build_audit_results
+from aqa_core.audit import CREDENTIAL_PATTERN_DETECTOR_IDS, build_audit_results
 from aqa_core.contracts import AgentPackage
 from aqa_core.persistence import (
     AuditRunRepository,
@@ -72,6 +72,29 @@ def render_audit_report(run: dict[str, object]) -> str:
             str(value if value is not None else "Not declared."), quote=True
         )
 
+    def pattern_evidence(check: dict[str, object]) -> str:
+        safe_findings = []
+        findings = check.get("findings")
+        if not isinstance(findings, list):
+            return ""
+        for finding in findings:
+            if not isinstance(finding, dict):
+                continue
+            detector_id = finding.get("detector_id")
+            line_number = finding.get("line_number")
+            if (
+                isinstance(detector_id, str)
+                and detector_id in CREDENTIAL_PATTERN_DETECTOR_IDS
+                and type(line_number) is int
+                and line_number > 0
+            ):
+                safe_findings.append(
+                    f"{escape(detector_id)} (line {line_number})"
+                )
+        if not safe_findings:
+            return ""
+        return "<br><strong>Pattern evidence:</strong> " + ", ".join(safe_findings)
+
     profile = run["profile"]
     pipeline = run["pipeline"]
     plan = run["plan"]
@@ -105,6 +128,7 @@ def render_audit_report(run: dict[str, object]) -> str:
         + escape(check.get("outcome")) + "</td><td>"
         + escape(check.get("evidence_mode")) + "</td><td>"
         + escape(check.get("summary"))
+        + pattern_evidence(check)
         + ("<br><strong>Error:</strong> " + escape(check["error"]) if check.get("error") else "")
         + "</td></tr>"
         for check in checks

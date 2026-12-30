@@ -17,6 +17,7 @@ from aqa_core.persistence import AuditRunRecord, Base
 
 
 API_TOKEN = "test-only-audit-run-token"
+SYNTHETIC_AWS_ACCESS_KEY_ID = "AKIA" + "ABCDEFGHIJKLMNOP"
 
 
 @pytest.fixture
@@ -189,12 +190,16 @@ def test_happy_path_persists_ordered_preflight_and_renders_html(
     assert [check["check_id"] for check in run["checks"]] == [
         "artifact_integrity",
         "markdown_non_empty",
+        "credential_pattern_scan",
         "artifact_integrity",
         "markdown_non_empty",
+        "credential_pattern_scan",
         "artifact_integrity",
         "tool_schema_json_object",
+        "credential_pattern_scan",
         "artifact_integrity",
         "content_format_not_assessed",
+        "credential_pattern_scan",
     ]
     assert [check["outcome"] for check in run["checks"]] == [
         "passed",
@@ -204,6 +209,10 @@ def test_happy_path_persists_ordered_preflight_and_renders_html(
         "passed",
         "passed",
         "passed",
+        "passed",
+        "passed",
+        "passed",
+        "not_assessed",
         "not_assessed",
     ]
     assert all(
@@ -285,6 +294,13 @@ private_note: DO_NOT_PERSIST_THIS_MANIFEST_CONTENT
         assert "DO_NOT_PERSIST_THIS_MANIFEST_CONTENT" not in json.dumps(
             persisted.results_json
         )
+    manifest_scan = next(
+        check
+        for check in run["checks"]
+        if check["artifact_path"] == "agent.yaml"
+        and check["check_id"] == "credential_pattern_scan"
+    )
+    assert manifest_scan["outcome"] == "passed"
     report = request("GET", f"/runs/{run['run_id']}/report", headers=auth_headers())
     assert "uploaded_manifest" in report.text
     assert "agent.yaml" in report.text
@@ -517,12 +533,24 @@ def test_integrity_failure_is_safe_and_prevents_content_passes(
 
     run = start_run(encoded_id).json()
 
-    integrity, markdown = run["checks"]
+    integrity = next(
+        check for check in run["checks"] if check["check_id"] == "artifact_integrity"
+    )
+    markdown = next(
+        check for check in run["checks"] if check["check_id"] == "markdown_non_empty"
+    )
+    credential_scan = next(
+        check
+        for check in run["checks"]
+        if check["check_id"] == "credential_pattern_scan"
+    )
     assert integrity["check_id"] == "artifact_integrity"
     assert integrity["outcome"] == "failed"
     assert markdown["check_id"] == "markdown_non_empty"
     assert markdown["outcome"] == "not_assessed"
     assert markdown["execution_status"] == "not_run"
+    assert credential_scan["outcome"] == "not_assessed"
+    assert credential_scan["execution_status"] == "not_run"
     assert run["overall_outcome"] == "failed"
     assert "C:\\" not in json.dumps(run)
 
@@ -536,7 +564,7 @@ def test_empty_markdown_fails_non_empty_check(audit_database) -> None:
 
     run = start_run(encoded_id).json()
 
-    assert [check["outcome"] for check in run["checks"]] == ["passed", "failed"]
+    assert [check["outcome"] for check in run["checks"]] == ["passed", "failed", "passed"]
     assert run["checks"][1]["error"] == "Expected at least one stored byte."
 
 
@@ -587,11 +615,215 @@ def test_unknown_kinds_and_extensions_are_not_assessed(audit_database) -> None:
     assert [check["outcome"] for check in run["checks"]] == [
         "passed",
         "not_assessed",
+        "not_assessed",
         "passed",
         "not_assessed",
+        "passed",
     ]
-    assert all(check["applicability"] == "inapplicable" for check in run["checks"][1::2])
+    assert run["checks"][1]["applicability"] == "inapplicable"
+    assert run["checks"][2]["applicability"] == "inapplicable"
+    assert run["checks"][4]["applicability"] == "inapplicable"
+    assert run["checks"][4]["check_id"] == "content_format_not_assessed"
     assert run["overall_outcome"] == "inconclusive"
+
+
+def test_synthetic_aws_pattern_has_only_safe_path_and_line_evidence(
+    audit_database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    synthetic_marker = SYNTHETIC_AWS_ACCESS_KEY_ID
+    artifact_path = "src/config.py"
+    encoded_id = register_and_ingest(
+        "credential-pattern-finding",
+        {artifact_path: f"# Synthetic fixture\nAWS_ACCESS_KEY_ID = '{synthetic_marker}'\n".encode()},
+        {artifact_path: "source_code"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(
+        check
+        for check in run["checks"]
+        if check["check_id"] == "credential_pattern_scan"
+    )
+
+    assert result["outcome"] == "failed"
+    assert result["summary"] == (
+        "Unverified credential-pattern match detected; this does not confirm an active credential."
+    )
+    assert result["pattern_catalog_version"] == "1.0"
+    assert result["artifact_path"] == artifact_path
+    assert result["findings"] == [
+        {"detector_id": "aws_access_key_id", "line_number": 2}
+    ]
+
+    serialized_run = json.dumps(run)
+    with Session(audit_database) as session:
+        persisted = session.get(AuditRunRecord, run["run_id"])
+        assert persisted is not None
+        serialized_persisted = json.dumps(persisted.results_json)
+    report = request(
+        "GET", f"/runs/{run['run_id']}/report", headers=auth_headers()
+    ).text
+    stdout = capsys.readouterr()
+    for output in (serialized_run, serialized_persisted, report, stdout.out, stdout.err):
+        assert synthetic_marker not in output
+    assert "AKIA" not in serialized_run
+    assert "aws_access_key_id" in report
+    assert "line 2" in report
+
+
+def test_pem_begin_marker_is_reported_without_retaining_marker_or_content(
+    audit_database,
+) -> None:
+    pem_marker = "-----BEGIN RSA " + "PRIVATE KEY-----"
+    encoded_id = register_and_ingest(
+        "pem-pattern-finding",
+        {"keys/synthetic.pem": f"{pem_marker}\nsynthetic fixture only\n".encode()},
+        {"keys/synthetic.pem": "unclassified"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(
+        check
+        for check in run["checks"]
+        if check["check_id"] == "credential_pattern_scan"
+    )
+
+    assert result["outcome"] == "failed"
+    assert result["findings"] == [
+        {"detector_id": "private_key_pem_begin", "line_number": 1}
+    ]
+    assert pem_marker not in json.dumps(run)
+    assert "synthetic fixture only" not in json.dumps(run)
+
+
+def test_github_google_and_slack_catalogue_patterns_are_identified_safely(
+    audit_database,
+) -> None:
+    synthetic_lines = [
+        "ghp_" + "A" * 36,
+        "github_pat_" + "B" * 20,
+        "AIza" + "C" * 35,
+        "xoxb-" + "1234567890",
+    ]
+    encoded_id = register_and_ingest(
+        "credential-pattern-catalogue",
+        {"docs/catalog.txt": ("\n".join(synthetic_lines) + "\n").encode()},
+        {"docs/catalog.txt": "plain_text"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(
+        check
+        for check in run["checks"]
+        if check["check_id"] == "credential_pattern_scan"
+    )
+
+    assert result["outcome"] == "failed"
+    assert result["findings"] == [
+        {"detector_id": "github_token", "line_number": 1},
+        {"detector_id": "github_token", "line_number": 2},
+        {"detector_id": "google_api_key", "line_number": 3},
+        {"detector_id": "slack_token", "line_number": 4},
+    ]
+    serialized_run = json.dumps(run)
+    assert all(value not in serialized_run for value in synthetic_lines)
+
+
+def test_normal_text_has_no_listed_credential_pattern(audit_database) -> None:
+    encoded_id = register_and_ingest(
+        "credential-pattern-clear",
+        {"docs/notes.txt": b"Ordinary documentation with no credential-shaped values.\n"},
+        {"docs/notes.txt": "plain_text"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(
+        check
+        for check in run["checks"]
+        if check["check_id"] == "credential_pattern_scan"
+    )
+
+    assert result["outcome"] == "passed"
+    assert "findings" not in result
+    assert "not exhaustive" in result["summary"]
+
+
+def test_binary_unknown_oversize_and_invalid_utf8_are_not_assessed(
+    audit_database,
+) -> None:
+    from aqa_core.audit import MAX_CREDENTIAL_SCAN_BYTES
+
+    encoded_id = register_and_ingest(
+        "credential-pattern-unassessed",
+        {
+            "recognized/binary.txt": b"text\x00binary",
+            "unknown/data.payload": SYNTHETIC_AWS_ACCESS_KEY_ID.encode(),
+            "recognized/large.txt": b"".join(
+                hashlib.sha256(index.to_bytes(4, "big")).digest()
+                for index in range((MAX_CREDENTIAL_SCAN_BYTES + 32) // 32)
+            ),
+            "recognized/invalid.txt": b"\xff\xfe",
+        },
+        {
+            "recognized/binary.txt": "plain_text",
+            "unknown/data.payload": "unclassified",
+            "recognized/large.txt": "plain_text",
+            "recognized/invalid.txt": "plain_text",
+        },
+    )
+
+    run = start_run(encoded_id).json()
+    scans = {
+        check["artifact_path"]: check
+        for check in run["checks"]
+        if check["check_id"] == "credential_pattern_scan"
+    }
+
+    assert all(result["outcome"] == "not_assessed" for result in scans.values())
+    assert scans["recognized/binary.txt"]["summary"] == (
+        "Artifact contains binary or control data; patterns were not assessed."
+    )
+    assert scans["unknown/data.payload"]["applicability"] == "inapplicable"
+    assert scans["recognized/large.txt"]["summary"] == (
+        "Recognized text artifact exceeds the 1 MiB scan limit; patterns were not assessed."
+    )
+    assert scans["recognized/invalid.txt"]["summary"] == (
+        "Artifact is not valid UTF-8 text; patterns were not assessed."
+    )
+    assert SYNTHETIC_AWS_ACCESS_KEY_ID not in json.dumps(run)
+
+
+def test_integrity_failure_prevents_credential_scan(
+    audit_database, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    artifact_path = "src/config.txt"
+    encoded_id = register_and_ingest(
+        "credential-pattern-integrity-failure",
+        {artifact_path: SYNTHETIC_AWS_ACCESS_KEY_ID.encode()},
+        {artifact_path: "plain_text"},
+    )
+    digest = hashlib.sha256(SYNTHETIC_AWS_ACCESS_KEY_ID.encode()).hexdigest()
+    blob = tmp_path / "artifact-store" / "sha256" / digest[:2] / digest
+    blob.write_bytes(b"corrupt bytes")
+
+    def unexpected_scan(*args, **kwargs):
+        raise AssertionError("Credential scan must not run after integrity failure.")
+
+    monkeypatch.setattr("aqa_core.audit._check_credential_patterns", unexpected_scan)
+    run = start_run(encoded_id).json()
+    integrity = next(
+        check for check in run["checks"] if check["check_id"] == "artifact_integrity"
+    )
+    scan = next(
+        check
+        for check in run["checks"]
+        if check["check_id"] == "credential_pattern_scan"
+    )
+
+    assert integrity["outcome"] == "failed"
+    assert scan["outcome"] == "not_assessed"
+    assert scan["execution_status"] == "not_run"
+    assert SYNTHETIC_AWS_ACCESS_KEY_ID not in json.dumps(run)
 
 
 def test_missing_package_version_and_run_return_stable_404(audit_database) -> None:
