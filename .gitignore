@@ -24,3 +24,7 @@ __pycache__/
 htmlcov/
 .venv/
 venv/
+
+# Web UI
+node_modules/
+web/dist/
