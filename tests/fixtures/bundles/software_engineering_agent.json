@@ -1,0 +1,32 @@
+{
+  "package_id": "sample-software-engineering-agent",
+  "version": "1.0.0",
+  "manifest": {
+    "name": "Code Review Assistant",
+    "domain": "software_engineering",
+    "capabilities": ["code_review", "test_planning"],
+    "review_policy": "human_review_required"
+  },
+  "artifacts": [
+    {
+      "path": "skills/review/SKILL.md",
+      "kind": "skill",
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "prompts/review-instructions.md",
+      "kind": "prompt",
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "config/agent.yaml",
+      "kind": "configuration",
+      "media_type": "application/yaml"
+    },
+    {
+      "path": "tools/repository-search.json",
+      "kind": "tool_schema",
+      "media_type": "application/json"
+    }
+  ]
+}

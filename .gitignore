@@ -1,0 +1,26 @@
+# Local databases and artifact content
+aqa.db
+aqa.db-*
+*.sqlite
+*.sqlite3
+data/
+
+# Local configuration and temporary files
+.env
+.env.*
+!.env.example
+tmp/
+temp/
+*.tmp
+*.temp
+
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
