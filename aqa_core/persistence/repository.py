@@ -7,7 +7,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from aqa_core.contracts import AgentManifest, AgentPackage, ArtifactMetadata
-from aqa_core.persistence.models import AgentPackageRecord, ArtifactMetadataRecord
+from aqa_core.persistence.models import (
+    AgentPackageRecord,
+    ArtifactMetadataRecord,
+    AuditRunRecord,
+)
 
 
 class DuplicatePackageVersionError(ValueError):
@@ -186,3 +190,35 @@ class PackageRepository:
         return DuplicatePackageVersionError(
             f"Package version already exists: {package.package_id}@{package.version}"
         )
+
+
+class AuditRunRepository:
+    """Persist and retrieve completed audit-run snapshots."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def add(
+        self,
+        *,
+        run_id: str,
+        package_id: str,
+        version: str,
+        overall_state: str,
+        overall_outcome: str,
+        results: dict[str, object],
+    ) -> AuditRunRecord:
+        record = AuditRunRecord(
+            run_id=run_id,
+            package_id=package_id,
+            version=version,
+            overall_state=overall_state,
+            overall_outcome=overall_outcome,
+            results_json=results,
+        )
+        self._session.add(record)
+        self._session.flush()
+        return record
+
+    def get(self, run_id: str) -> AuditRunRecord | None:
+        return self._session.get(AuditRunRecord, run_id)

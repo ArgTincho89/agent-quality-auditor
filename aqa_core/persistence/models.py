@@ -1,4 +1,4 @@
-"""Portable SQLAlchemy models for package and artifact-reference metadata."""
+"""Portable SQLAlchemy models for packages, artifact references, and audit runs."""
 
 from datetime import datetime
 from typing import Any
@@ -76,3 +76,19 @@ class ArtifactMetadataRecord(Base):
     )
 
     package: Mapped[AgentPackageRecord] = relationship(back_populates="artifacts")
+
+
+class AuditRunRecord(Base):
+    """Persist one completed static package preflight and its serialized evidence."""
+
+    __tablename__ = "audit_runs"
+
+    run_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    package_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    version: Mapped[str] = mapped_column(String(255), nullable=False)
+    overall_state: Mapped[str] = mapped_column(String(32), nullable=False)
+    overall_outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.current_timestamp()
+    )
+    results_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)

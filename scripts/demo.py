@@ -239,12 +239,12 @@ def main() -> int:
 
                 with database_engine.connect() as connection:
                     migration_revision = connection.scalar(text("SELECT version_num FROM alembic_version"))
-                if migration_revision != "0002_artifact_fingerprints":
+                if migration_revision != "0003_audit_runs":
                     raise RuntimeError("Temporary database migrations did not reach head.")
                 if not database_path.is_file():
                     raise RuntimeError("Expected isolated SQLite database was not created.")
 
-                print("Migrations: base -> head (0002_artifact_fingerprints) OK")
+                print("Migrations: base -> head (0003_audit_runs) OK")
                 asyncio.run(exercise_api(api, token, artifact_directory))
                 return 0
             finally:

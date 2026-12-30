@@ -2,7 +2,7 @@
 
 ## Current foundation
 
-The API exposes an unauthenticated `GET /health` and shared-key-protected catalog endpoints. The Phase 0.6 slice adds opaque ZIP artifact ingestion at `POST /packages/{package_id}/versions/{version}/artifacts`. Agent evaluation, pipeline runtime, and UI remain unimplemented. See [PLAN_DESARROLLO_AQA.md](PLAN_DESARROLLO_AQA.md) for phase status and limits.
+The API exposes an unauthenticated `GET /health` and shared-key-protected catalog, ingestion, and static preflight run endpoints. The Phase 1.1 slice connects explicit metadata profiling, check planning, deterministic package checks, and JSON/HTML results for already ingested packages. This is a package preflight, not behavioral agent evaluation; full adapter execution, live progress, and a dashboard remain unimplemented. See [PLAN_DESARROLLO_AQA.md](PLAN_DESARROLLO_AQA.md) for phase status and limits.
 
 Requires Python 3.12 or newer. `requirements.txt` pins the direct project dependencies; it is not a complete transitive lock file.
 
@@ -20,7 +20,7 @@ py -m uvicorn aqa_api.main:app --reload
 
 The health endpoint is available at `http://127.0.0.1:8000/health`.
 
-Catalog requests require an `X-AQA-API-Key` header matching `AQA_API_TOKEN`. Configure the token through a secure local environment mechanism outside the repository; never commit, log, or paste its value into project files. If the server token is unset, catalog endpoints return `503`; missing or invalid request keys return `401`.
+Catalog, ingestion, and audit-run requests require an `X-AQA-API-Key` header matching `AQA_API_TOKEN`. Configure the token through a secure local environment mechanism outside the repository; never commit, log, or paste its value into project files. If the server token is unset, protected endpoints return `503`; missing or invalid request keys return `401`.
 
 This is a provisional shared local development key, not user identity, tenant isolation, RBAC, or production authentication. Keep the service bound to localhost and do not expose it over a network.
 
@@ -50,6 +50,26 @@ The transport choice is provisional: files may use arbitrary extensions and are 
 
 Limits must be positive integers within implementation ceilings. Blob files use `sha256/<first-two-hex>/<full-sha256>` keys under `AQA_ARTIFACT_DIR` (default `data/artifacts/`); archive paths are never used as filesystem paths. Keep any custom storage directory outside the repository or Git-ignored. The archive is streamed into a size-capped temporary file. Database writes happen only after blob storage succeeds. If the database transaction subsequently fails, unreferenced content-addressed blobs may remain as harmless orphans; no database row points to an unstored blob. Local databases, default artifact data, temporary files, environment files, and Python caches are ignored by Git.
 
+## Static package preflight (Phase 1.1)
+
+After a package version has been ingested, create a synchronous static preflight run:
+
+```powershell
+py -m alembic upgrade head
+```
+
+```http
+POST /packages/{package_id}/versions/{version}/runs
+GET  /runs/{run_id}
+GET  /runs/{run_id}/report
+```
+
+All three routes require the same `X-AQA-API-Key` shared local key. Run JSON contains the ordered `profile` → `plan` → `deterministic_checks` → `report` stages, applicability reasons, per-artifact check results, and path/hash evidence references. The HTML endpoint renders the same persisted snapshot as a simple accessible report.
+
+Checks verify each content-addressed blob's hash and size, check that recognized Markdown/skill/documentation artifacts are non-empty, and parse only artifacts explicitly declared with kind `tool_schema` as UTF-8 JSON with a top-level object. Unknown content is reported as `not_assessed`. Profiling uses only explicitly declared package/manifest domain and capability metadata.
+
+No package code, skills, prompts, YAML, or tools are executed; no external LLM, endpoint, or service is called. A passed preflight is not a verdict on agent behavior or a quality certification. This slice has no background worker, live progress, or full UI dashboard; those remain future work.
+
 ## Run local checks
 
 Run the test suite and Python syntax compilation from the project root:
@@ -72,8 +92,8 @@ The demo explicitly migrates an isolated temporary SQLite database from `base` t
 
 The temporary database, blob directory, and high-entropy API token are isolated for the run; environment values are restored and temporary files are removed on success or failure. Work stays under the Git-ignored project `data/` directory. The demo binds no port, starts no external service, and does not access the default database or blob store. Artifacts remain opaque and are not evaluated or executed.
 
-This acceptance covers only the local Phase 0 foundation. It does not mean AQA's audit product is complete: no agent evaluation, audit pipeline, or user-facing UI is implemented. Malware, secret, and PII scanning are also not implemented. See the [Phase 0 decision report](docs/decisions/0001-phase-zero-foundation.md) and [roadmap](PLAN_DESARROLLO_AQA.md) for accepted decisions and limitations.
+This acceptance covers only the local Phase 0 foundation. The later Phase 1.1 static package preflight does not mean AQA's audit product is complete: behavioral agent evaluation, adapter execution, live progress, and a full user-facing dashboard are not implemented. Malware, secret, and PII scanning are also not implemented. See the [Phase 0 decision report](docs/decisions/0001-phase-zero-foundation.md), [static preflight decision](docs/decisions/0002-static-package-preflight.md), and [roadmap](PLAN_DESARROLLO_AQA.md) for accepted decisions and limits.
 
 Latest local verification and the PostgreSQL integration status are recorded in [PLAN_DESARROLLO_AQA.md](PLAN_DESARROLLO_AQA.md).
 
-Next recommended milestone: **Phase 1 MVP audit vertical slice**, starting by defining profiling, planning, execution, and reporting pipeline boundaries. This work is planned, not implemented. The ZIP transport, path safety rules, and limit defaults remain provisional v1 decisions. Catalog and ingestion operations use only the provisional local shared key. Keep the service bound to localhost and do not expose it over a network.
+Next recommended milestone: **adapter contract and first safe execution mode**. Define invocation, side-effect limits, and observable evidence before connecting an agent; later work should add visible progress and linked results. The Phase 1.1 preflight is static and is not behavioral evaluation. The ZIP transport, path safety rules, and limit defaults remain provisional v1 decisions. Protected catalog, ingestion, and run operations use only the provisional local shared key. Keep the service bound to localhost and do not expose it over a network.

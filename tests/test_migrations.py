@@ -44,6 +44,7 @@ def test_migrations_upgrade_rollback_and_reupgrade_preserve_existing_records(
     assert set(inspect(engine).get_table_names()) >= {
         "agent_packages",
         "artifact_metadata",
+        "audit_runs",
         "alembic_version",
     }
     assert {"package_fingerprint"}.issubset(
@@ -59,6 +60,7 @@ def test_migrations_upgrade_rollback_and_reupgrade_preserve_existing_records(
         assert connection.scalar(text("SELECT sha256 FROM artifact_metadata")) is None
 
     command.downgrade(config, "0001_initial")
+    assert "audit_runs" not in inspect(engine).get_table_names()
     assert "package_fingerprint" not in {
         column["name"] for column in inspect(engine).get_columns("agent_packages")
     }

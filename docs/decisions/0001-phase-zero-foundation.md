@@ -21,8 +21,8 @@ This decision records the implemented Phase 0 baseline. It does not declare the 
 
 `py scripts/demo.py` applies migrations from `base` to `head` in a temporary SQLite database and exercises registration, ZIP upload, retrieval, and independent artifact/fingerprint checks for two synthetic multi-artifact packages. The run has no external service or default database/blob-store side effects.
 
-The acceptance does not include PostgreSQL verification, malware/secret/PII scanning, agent evaluation, an executable audit pipeline, workers, or a user-facing audit UI. Blob orphan cleanup after a later database failure, production authentication, and deployment controls remain open. The local demo proves package catalog and safe ingestion only.
+The Phase 0 acceptance does not include PostgreSQL verification, malware/secret/PII scanning, agent evaluation, workers, or a user-facing audit UI. The later Phase 1.1 static package preflight does not execute an agent or provide live progress. Blob orphan cleanup after a later database failure, production authentication, and deployment controls remain open. The local Phase 0 demo proves package catalog and safe ingestion only.
 
 ## Next milestone
 
-Start the Phase 1 MVP audit vertical slice by defining the boundaries between agent profiling, audit planning, execution, and reporting. These capabilities are planned and do not yet exist.
+The Phase 1.1 static package preflight is recorded in [Decision 0002](0002-static-package-preflight.md). The next recommended slice is an adapter contract and first safe execution mode; later work should add visible progress and linked results without implying universal agent support.

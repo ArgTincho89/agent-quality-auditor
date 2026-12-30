@@ -6,16 +6,24 @@ from aqa_core.persistence.database import (
     create_session_factory,
     get_database_url,
 )
-from aqa_core.persistence.models import ArtifactMetadataRecord, Base, AgentPackageRecord
+from aqa_core.persistence.models import (
+    ArtifactMetadataRecord,
+    AuditRunRecord,
+    Base,
+    AgentPackageRecord,
+)
 from aqa_core.persistence.repository import (
     DuplicatePackageVersionError,
     ImmutablePackageVersionError,
+    AuditRunRepository,
     PackageRepository,
 )
 
 __all__ = [
     "ArtifactMetadataRecord",
     "AgentPackageRecord",
+    "AuditRunRecord",
+    "AuditRunRepository",
     "Base",
     "DEFAULT_DATABASE_URL",
     "DuplicatePackageVersionError",

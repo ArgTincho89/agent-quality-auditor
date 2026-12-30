@@ -1,11 +1,13 @@
+import html
 import os
 import secrets
 from collections.abc import Iterator
 import tempfile
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
@@ -19,8 +21,10 @@ from aqa_core.artifact_ingestion import (
     default_storage_root,
     ingest_zip,
 )
+from aqa_core.audit import build_audit_results
 from aqa_core.contracts import AgentPackage
 from aqa_core.persistence import (
+    AuditRunRepository,
     DuplicatePackageVersionError,
     ImmutablePackageVersionError,
     PackageRepository,
@@ -46,6 +50,88 @@ def package_response_data(package: AgentPackage) -> dict[str, object]:
 
 def package_json_response(package: AgentPackage, *, status_code: int = 200) -> JSONResponse:
     return JSONResponse(content=package_response_data(package), status_code=status_code)
+
+
+def audit_run_response_data(record) -> dict[str, object]:
+    created_at = record.created_at
+    return {
+        "run_id": record.run_id,
+        "package_id": record.package_id,
+        "version": record.version,
+        "overall_state": record.overall_state,
+        "overall_outcome": record.overall_outcome,
+        "created_at": created_at.isoformat() if created_at is not None else None,
+        **record.results_json,
+    }
+
+
+def render_audit_report(run: dict[str, object]) -> str:
+    """Render a static report; escape every value sourced from stored package data."""
+    def escape(value: object) -> str:
+        return html.escape(
+            str(value if value is not None else "Not declared."), quote=True
+        )
+
+    profile = run["profile"]
+    pipeline = run["pipeline"]
+    plan = run["plan"]
+    checks = run["checks"]
+    assert (
+        isinstance(profile, dict)
+        and isinstance(pipeline, list)
+        and isinstance(plan, list)
+        and isinstance(checks, list)
+    )
+    capabilities = profile.get("capabilities", [])
+    capability_items = "".join(f"<li>{escape(value)}</li>" for value in capabilities)
+    if not capability_items:
+        capability_items = "<li>None declared</li>"
+    pipeline_items = "".join(
+        "<li><strong>" + escape(stage.get("stage_id")) + "</strong> — "
+        + escape(stage.get("state")) + ": " + escape(stage.get("summary")) + "</li>"
+        for stage in pipeline
+    )
+    plan_reasons = {
+        (artifact_plan.get("artifact_path"), candidate.get("check_id")): candidate.get("reason")
+        for artifact_plan in plan
+        for candidate in artifact_plan.get("checks", [])
+    }
+    result_rows = "".join(
+        "<tr><td>" + escape(check.get("artifact_path")) + "</td><td>"
+        + escape(check.get("check_id")) + "</td><td>"
+        + "<strong>" + escape(check.get("applicability")) + "</strong><br>"
+        + escape(plan_reasons.get((check.get("artifact_path"), check.get("check_id")))) + "</td><td>"
+        + escape(check.get("artifact_sha256")) + "</td><td>"
+        + escape(check.get("outcome")) + "</td><td>"
+        + escape(check.get("evidence_mode")) + "</td><td>"
+        + escape(check.get("summary"))
+        + ("<br><strong>Error:</strong> " + escape(check["error"]) if check.get("error") else "")
+        + "</td></tr>"
+        for check in checks
+    )
+    if not result_rows:
+        result_rows = '<tr><td colspan="7">No artifact checks were planned.</td></tr>'
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        "<title>Static package preflight report</title></head><body><main>"
+        "<h1>Static package preflight report</h1>"
+        "<p>This report checks package files only. It is not a behavioral agent evaluation.</p>"
+        "<dl><dt>Package</dt><dd>" + escape(run.get("package_id")) + "</dd>"
+        "<dt>Version</dt><dd>" + escape(run.get("version")) + "</dd>"
+        "<dt>Run</dt><dd>" + escape(run.get("run_id")) + "</dd>"
+        "<dt>Outcome</dt><dd>" + escape(run.get("overall_outcome")) + "</dd>"
+        "<dt>Domain</dt><dd>" + escape(profile.get("domain")) + "</dd>"
+        "<dt>Declared capabilities</dt><dd><ul>" + capability_items + "</ul></dd></dl>"
+        '<h2>Ordered pipeline</h2><ol aria-label="Audit pipeline">' + pipeline_items + "</ol>"
+        + "<h2>Check results</h2><table><caption>Static preflight checks and evidence summaries</caption>"
+        "<thead><tr><th scope=\"col\">Artifact path</th><th scope=\"col\">Check</th>"
+        "<th scope=\"col\">Applicability and reason</th><th scope=\"col\">Artifact SHA-256</th>"
+        "<th scope=\"col\">Outcome</th>"
+        "<th scope=\"col\">Evidence</th>"
+        "<th scope=\"col\">Summary</th></tr></thead><tbody>" + result_rows
+        + "</tbody></table></main></body></html>"
+    )
 
 
 app = FastAPI(title="Agent Quality Auditor API")
@@ -247,3 +333,66 @@ async def ingest_package_artifacts(
         session.rollback()
         raise HTTPException(status_code=503, detail="Artifact metadata could not be persisted.") from error
     return package_json_response(ingested)
+
+
+@app.post(
+    "/packages/{package_id}/versions/{version}/runs",
+    status_code=201,
+    dependencies=[Depends(require_catalog_api_key)],
+)
+def create_audit_run(
+    package_id: str,
+    version: str,
+    session: Annotated[Session, Depends(get_database_session)],
+) -> JSONResponse:
+    package = PackageRepository(session).get(package_id, version)
+    if package is None:
+        raise HTTPException(status_code=404, detail="Package version not found.")
+    if package.package_fingerprint is None:
+        raise HTTPException(status_code=409, detail="Package version has not been ingested.")
+
+    results = build_audit_results(package, default_storage_root())
+    repository = AuditRunRepository(session)
+    try:
+        record = repository.add(
+            run_id=str(uuid4()),
+            package_id=package.package_id,
+            version=package.version,
+            overall_state=str(results["overall_state"]),
+            overall_outcome=str(results["overall_outcome"]),
+            results=results,
+        )
+        session.commit()
+    except SQLAlchemyError as error:
+        session.rollback()
+        raise HTTPException(status_code=503, detail="Audit run could not be persisted.") from error
+    return JSONResponse(content=audit_run_response_data(record), status_code=201)
+
+
+@app.get(
+    "/runs/{run_id}",
+    dependencies=[Depends(require_catalog_api_key)],
+)
+def get_audit_run(
+    run_id: str,
+    session: Annotated[Session, Depends(get_database_session)],
+) -> JSONResponse:
+    record = AuditRunRepository(session).get(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Audit run not found.")
+    return JSONResponse(content=audit_run_response_data(record))
+
+
+@app.get(
+    "/runs/{run_id}/report",
+    response_class=HTMLResponse,
+    dependencies=[Depends(require_catalog_api_key)],
+)
+def get_audit_run_report(
+    run_id: str,
+    session: Annotated[Session, Depends(get_database_session)],
+) -> HTMLResponse:
+    record = AuditRunRepository(session).get(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Audit run not found.")
+    return HTMLResponse(content=render_audit_report(audit_run_response_data(record)))
