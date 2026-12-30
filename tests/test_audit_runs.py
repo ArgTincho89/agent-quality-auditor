@@ -192,6 +192,8 @@ def test_happy_path_persists_ordered_preflight_and_renders_html(
         "profile",
         "plan",
         "deterministic_checks",
+        "quality_scoring",
+        "behaviour",
         "report",
     ]
     assert [check["check_id"] for check in run["checks"]] == [
@@ -241,12 +243,13 @@ def test_happy_path_persists_ordered_preflight_and_renders_html(
     report = request("GET", f"/runs/{run['run_id']}/report", headers=auth_headers())
     assert report.status_code == 200
     assert report.headers["content-type"].startswith("text/html")
-    assert "Ordered pipeline" in report.text
-    assert "Check results" in report.text
-    assert "Applicability and reason" in report.text
-    assert "not_assessed" in report.text
-    assert "Static package preflight only" in report.text
-    assert "Profile source" in report.text
+    assert "Recorrido de la auditoría" in report.text
+    assert "Higiene del paquete" in report.text
+    assert "Aplicabilidad:" in report.text
+    assert "Sin evaluar" in report.text and "not_assessed" in report.text
+    assert "Calidad por aspecto" in report.text
+    assert "Fuente del perfil" in report.text
+    assert "<script" not in report.text
     assert not list(tmp_path.glob("**/*.py"))
 
 
@@ -311,7 +314,7 @@ private_note: DO_NOT_PERSIST_THIS_MANIFEST_CONTENT
     report = request("GET", f"/runs/{run['run_id']}/report", headers=auth_headers())
     assert "uploaded_manifest" in report.text
     assert "agent.yaml" in report.text
-    assert "Declared profile fields" in report.text
+    assert "Campos declarados" in report.text
 
 
 @pytest.mark.parametrize(
@@ -1379,7 +1382,7 @@ def test_synthetic_aws_pattern_has_only_safe_path_and_line_evidence(
         assert synthetic_marker not in output
     assert "AKIA" not in serialized_run
     assert "aws_access_key_id" in report
-    assert "line 2" in report
+    assert "línea 2" in report
 
 
 def test_pem_begin_marker_is_reported_without_retaining_marker_or_content(

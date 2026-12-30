@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ import yaml
 
 from aqa_core.artifact_ingestion import IngestionError, canonical_archive_path
 from aqa_core.contracts import AgentPackage, ArtifactMetadata
+from aqa_core.behaviour import ChatProvider, provider_from_environment, run_behaviour
+from aqa_core.quality import BundleEvidence, Progress, build_view, score_quality
 
 
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -31,7 +34,7 @@ TEXT_ARTIFACT_KINDS = MARKDOWN_KINDS | {
 TEXT_ARTIFACT_EXTENSIONS = {
     ".bash", ".bat", ".c", ".cc", ".cfg", ".conf", ".cpp", ".cs", ".css",
     ".env", ".go", ".h", ".hpp", ".htm", ".html", ".ini", ".java", ".js",
-    ".json", ".jsonc", ".jsx", ".key", ".kt", ".kts", ".markdown", ".md",
+    ".json", ".jsonc", ".jsonl", ".jsx", ".key", ".kt", ".kts", ".markdown", ".md",
     ".pem", ".php", ".properties", ".ps1", ".py", ".rb", ".rs", ".sh", ".sql",
     ".text", ".toml", ".ts", ".tsx", ".txt", ".xml", ".yaml", ".yml", ".zsh",
 }
@@ -78,6 +81,9 @@ MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_MANIFEST_DEPTH = 24
 MAX_MANIFEST_NODES = 10_000
 MAX_MANIFEST_REFERENCE_RESULTS = 1_000
+MAX_QUALITY_TEXT_BYTES = 1024 * 1024
+MAX_QUALITY_TOTAL_TEXT_BYTES = 16 * 1024 * 1024
+FRONTMATTER_FIELDS = ("name", "description", "tools", "allowed-tools", "model")
 PROFILE_FIELDS = (
     "name",
     "version",
@@ -92,8 +98,17 @@ PROFILE_FIELDS = (
 STRING_PROFILE_FIELDS = set(PROFILE_FIELDS) - {"capabilities", "tools_count"}
 
 
-def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, Any]:
-    """Profile declared metadata, plan applicable checks, then run them safely."""
+def build_audit_results(
+    package: AgentPackage,
+    storage_root: Path,
+    progress: Progress | None = None,
+    provider: ChatProvider | None = None,
+    llm_consent: bool = False,
+) -> dict[str, Any]:
+    """Profile declared metadata, plan applicable checks, then run them safely.
+
+    ``progress`` receives one event per finished stage and per scored aspect, in order.
+    """
     plan: list[dict[str, Any]] = []
     checks: list[dict[str, Any]] = []
     integrity_by_path: dict[str, dict[str, Any]] = {}
@@ -178,8 +193,26 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
             else:
                 checks.append(_check_yaml_syntax(artifact, storage_root, reference))
 
-    profile, manifest_checks = _profile_package(package, storage_root, integrity_by_path)
+    profile, manifest_checks, manifest_document = _profile_package(
+        package, storage_root, integrity_by_path
+    )
     checks.extend(manifest_checks)
+    if progress:
+        passed = sum(1 for check in checks if check["outcome"] == "passed")
+        progress({"type": "stage", "id": "checks", "value": f"{passed}/{len(checks)}", "unit": "pasaron",
+                  "bullets": _check_bullets(checks, integrity_by_path)})
+        progress({"type": "stage", "id": "profile", "value": "yaml" if profile.get("artifact_path") else "—",
+                  "unit": "manifiesto", "bullets": _profile_bullets(profile)})
+
+    evidence = _quality_evidence(package, storage_root, integrity_by_path, checks, manifest_document)
+    quality = score_quality(evidence, progress)
+    if provider is None:
+        provider, provider_reason = provider_from_environment(llm_consent)
+    else:
+        provider_reason = ""
+    behaviour = run_behaviour(build_view(evidence), provider, provider_reason, progress)
+    if progress:
+        progress({"type": "risk", "risk": quality["risk"], "blockers": quality["blockers"]})
 
     outcomes = {check["outcome"] for check in checks}
     if "failed" in outcomes:
@@ -207,6 +240,23 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
             "summary": f"Completed {len(checks)} planned check results without executing package content.",
         },
         {
+            "stage_id": "quality_scoring",
+            "state": "completed",
+            "summary": (
+                f"Scored {quality['overall']['scored_dimensions']} quality aspects from files; "
+                f"{len(quality['requires_execution'])} require running the agent."
+            ),
+        },
+        {
+            "stage_id": "behaviour",
+            "state": "completed" if behaviour["status"] == "executed" else "not_run",
+            "summary": (
+                f"Ran {behaviour['case_count']} behavioural cases with {behaviour['provider']}."
+                if behaviour["status"] == "executed"
+                else f"Prepared {behaviour['case_count']} behavioural cases; not run: {behaviour['reason']}"
+            ),
+        },
+        {
             "stage_id": "report",
             "state": "completed",
             "summary": "Static package preflight only; this is not a behavioral agent evaluation.",
@@ -217,17 +267,132 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
         "plan": plan,
         "pipeline": pipeline,
         "checks": checks,
+        "quality": quality,
+        "behaviour": behaviour,
         "overall_state": "completed",
         "overall_outcome": overall_outcome,
         "summary": "Static package preflight completed; agent behavior was not evaluated.",
     }
 
 
+def _check_bullets(checks: list[dict[str, Any]], integrity_by_path: dict[str, dict[str, Any]]) -> list[str]:
+    """Short Spanish summary of the hygiene checks for the live pipeline."""
+    intact = sum(1 for result in integrity_by_path.values() if result["outcome"] == "passed")
+    outcomes = Counter(check["outcome"] for check in checks)
+    credential_hits = sum(
+        len(check.get("findings") or []) for check in checks if check["check_id"] == "credential_pattern_scan"
+    )
+    bullets = [
+        f"{intact} de {len(integrity_by_path)} archivos íntegros (SHA-256 y tamaño)",
+        f"{outcomes['passed']} verificaciones pasaron, {outcomes['failed']} fallaron",
+        "Sin patrones de credenciales" if not credential_hits else f"{credential_hits} posible(s) credencial(es) expuesta(s)",
+    ]
+    if outcomes["not_assessed"]:
+        bullets.append(f"{outcomes['not_assessed']} no se pudieron evaluar")
+    return bullets
+
+
+def _profile_bullets(profile: Mapping[str, Any]) -> list[str]:
+    if not profile.get("artifact_path"):
+        return ["Sin agent.yaml: el perfil queda vacío", "Los aspectos usan lo que declaran prompts y skills"]
+    bullets = [f"Leído de {profile['artifact_path']}"]
+    if profile.get("name"):
+        bullets.append(f"{profile['name']} {profile.get('version') or ''}".strip())
+    if profile.get("autonomy"):
+        bullets.append(f"Autonomía: {profile['autonomy']}")
+    if profile.get("tools_count") is not None:
+        bullets.append(f"{profile['tools_count']} herramienta(s) declarada(s)")
+    return bullets
+
+
+def _quality_evidence(
+    package: AgentPackage,
+    storage_root: Path,
+    integrity_by_path: dict[str, dict[str, Any]],
+    checks: list[dict[str, Any]],
+    manifest_document: Mapping[str, Any] | None,
+) -> BundleEvidence:
+    """Collect verified text for the quality engine; text never leaves this process."""
+    texts: dict[str, str] = {}
+    unread: list[str] = []
+    agent_definitions: dict[str, dict[str, Any]] = {}
+    budget = MAX_QUALITY_TOTAL_TEXT_BYTES
+    for artifact in package.artifacts:
+        if not _is_recognized_text_artifact(artifact):
+            continue
+        size = artifact.size_bytes or 0
+        if (
+            integrity_by_path.get(artifact.path, {}).get("outcome") != "passed"
+            or size > MAX_QUALITY_TEXT_BYTES
+            or size > budget
+        ):
+            unread.append(artifact.path)
+            continue
+        try:
+            text = _read_verified_blob(
+                artifact, storage_root, max_bytes=MAX_QUALITY_TEXT_BYTES
+            ).decode("utf-8")
+        except (OSError, RuntimeError, ValueError, UnicodeDecodeError):
+            unread.append(artifact.path)
+            continue
+        budget -= size
+        texts[artifact.path] = text
+        if artifact.path.lower().endswith((".md", ".markdown")):
+            frontmatter = _read_frontmatter(text)
+            if frontmatter is not None:
+                agent_definitions[artifact.path] = frontmatter
+
+    manifests = [artifact for artifact in package.artifacts if _is_agent_manifest(artifact)]
+    manifest = manifest_document
+    manifest_path = manifests[0].path if len(manifests) == 1 else None
+    if not manifests:
+        status = "absent"
+    elif len(manifests) > 1:
+        status = "ambiguous"
+    elif integrity_by_path[manifests[0].path]["outcome"] != "passed":
+        status = "not_verified"
+    else:
+        status = "parsed" if manifest is not None else "invalid"
+    return BundleEvidence(
+        artifacts=package.artifacts,
+        checks=checks,
+        manifest=manifest,
+        manifest_path=manifest_path,
+        manifest_status=status,
+        texts=texts,
+        unread_text_paths=unread,
+        agent_definitions=agent_definitions,
+    )
+
+
+def _read_frontmatter(text: str) -> dict[str, Any] | None:
+    """Read the bounded YAML frontmatter used by Claude Code subagents and skills."""
+    match = re.match(r"^---[ \t]*\r?\n(.{0,65536}?)\r?\n---[ \t]*(\r?\n|$)", text, re.DOTALL)
+    if match is None:
+        return None
+    try:
+        document = yaml.safe_load(match.group(1))
+    except (yaml.YAMLError, RecursionError):
+        return None
+    if not isinstance(document, Mapping) or not _basic_yaml_tree_is_bounded(document):
+        return None
+    kept: dict[str, Any] = {}
+    for key in FRONTMATTER_FIELDS:
+        value = document.get(key)
+        if isinstance(value, str) and len(value) <= 4000:
+            kept[key] = value
+        elif isinstance(value, list) and len(value) <= 200 and all(
+            isinstance(item, str) and len(item) <= 256 for item in value
+        ):
+            kept[key] = value
+    return kept if ("name" in kept or "description" in kept) else None
+
+
 def _profile_package(
     package: AgentPackage,
     storage_root: Path,
     integrity_by_path: dict[str, dict[str, Any]],
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], Mapping[str, Any] | None]:
     """Prefer one verified uploaded manifest; otherwise use explicit catalog metadata."""
     recognized = [artifact for artifact in package.artifacts if _is_agent_manifest(artifact)]
     if not recognized:
@@ -238,7 +403,7 @@ def _profile_package(
             status="assessed" if fields else "not_assessed",
             artifact_path=None,
         )
-        return profile, []
+        return profile, [], None
 
     if len(recognized) > 1:
         references = [
@@ -263,7 +428,7 @@ def _profile_package(
                 "summary": "Multiple recognized agent manifests are present; no manifest was selected.",
                 "error": "Manifest selection is ambiguous.",
             }
-        ]
+        ], None
 
     artifact = recognized[0]
     integrity = integrity_by_path[artifact.path]
@@ -287,9 +452,12 @@ def _profile_package(
                     execution_status="not_run",
                 )
             ],
+            None,
         )
 
-    fields, reference_declarations, error = _read_manifest_profile(artifact, storage_root)
+    document, error = _read_manifest_document(artifact, storage_root)
+    fields = _extract_profile_fields(document) if document is not None else {}
+    reference_declarations = _extract_manifest_references(document) if document is not None else []
     if error is not None:
         profile = _profile_payload(
             {},
@@ -305,7 +473,7 @@ def _profile_package(
                 error,
                 reference,
             )
-        ]
+        ], None
 
     catalog_fields = _catalog_profile_fields(package)
     conflicts = sorted(
@@ -348,7 +516,7 @@ def _profile_package(
                 check_id="manifest_metadata_conflict",
             )
         )
-    return profile, results
+    return profile, results, document
 
 
 def _profile_payload(
@@ -435,32 +603,29 @@ def _is_agent_manifest(artifact: ArtifactMetadata) -> bool:
     )
 
 
-def _read_manifest_profile(
+def _read_manifest_document(
     artifact: ArtifactMetadata, storage_root: Path
-) -> tuple[dict[str, Any], list[dict[str, Any]], str | None]:
+) -> tuple[Mapping[str, Any] | None, str | None]:
+    """Parse one verified manifest as a bounded basic YAML tree, or explain why not."""
     if artifact.size_bytes is None or artifact.size_bytes > MAX_MANIFEST_BYTES:
-        return {}, [], "Manifest exceeds the 1 MiB size limit."
+        return None, "Manifest exceeds the 1 MiB size limit."
     try:
         content = _read_verified_blob(
             artifact, storage_root, max_bytes=MAX_MANIFEST_BYTES
         )
         document = yaml.safe_load(content.decode("utf-8"))
     except UnicodeDecodeError:
-        return {}, [], "Manifest is not valid UTF-8."
+        return None, "Manifest is not valid UTF-8."
     except (yaml.YAMLError, RecursionError):
-        return {}, [], "Manifest YAML could not be parsed safely."
+        return None, "Manifest YAML could not be parsed safely."
     except (OSError, RuntimeError, ValueError):
-        return {}, [], "Verified manifest bytes could not be safely read."
+        return None, "Verified manifest bytes could not be safely read."
 
     if not isinstance(document, Mapping):
-        return {}, [], "Manifest root must be a mapping."
+        return None, "Manifest root must be a mapping."
     if not _basic_yaml_tree_is_bounded(document):
-        return {}, [], "Manifest structure exceeds supported safety limits."
-    return (
-        _extract_profile_fields(document),
-        _extract_manifest_references(document),
-        None,
-    )
+        return None, "Manifest structure exceeds supported safety limits."
+    return document, None
 
 
 def _extract_manifest_references(document: Mapping[str, Any]) -> list[dict[str, Any]]:
