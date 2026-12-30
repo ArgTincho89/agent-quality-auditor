@@ -1,6 +1,6 @@
 # Decision 0002: Static package preflight boundary
 
-**Status:** Implemented as bounded Phase 1.1–1.5 slices · **Date:** 2026-12-30
+**Status:** Implemented as bounded Phase 1.1–1.6 slices · **Date:** 2026-12-30
 
 ## Decision
 
@@ -17,6 +17,20 @@ After integrity passes, the file-first audit also validates UTF-8 JSON syntax fo
 The uploaded bundle is the primary input for static audits. Static profiling and file checks do not require an HTTP, Python, MCP, or other runtime adapter. AQA reads one manifest only when its artifact kind is `agent_manifest`, its basename ends with `.agent.yaml`, or its path is the root-level `agent.yaml` / `agent.yml`. Artifact integrity must pass before parsing. The parser is PyYAML `safe_load`, restricted to 1 MiB, one YAML document, a mapping root, and a bounded basic-value tree. Only `metadata.name/version/team` and `spec.purpose/framework/autonomy/domain/capabilities/tools_count` are retained.
 
 An uploaded manifest takes precedence over catalog JSON metadata. A check result reports disagreements for known fields declared by both sources. Multiple recognized manifests produce an explicit ambiguous/not-assessed result rather than an arbitrary selection. If no recognized manifest exists, the profile uses explicit catalog metadata only. YAML text and unrecognized fields are excluded from persisted run results. Other YAML, Markdown, skills, code, and tool outputs are not parsed for profiling and remain unassessed unless a separate explicit check supports them.
+
+## Optional manifest reference check (Phase 1.6)
+
+For exactly one integrity-verified recognized uploaded manifest, AQA checks only these optional string path conventions under `spec`:
+
+| Field | Recognized declaration |
+|---|---|
+| `prompts.system` | A string value |
+| `knowledge[*].path` | A `path` string in a mapping list entry |
+| `tools[*].spec` | A `spec` string in a mapping list entry |
+
+Each declared string passes the existing canonical relative POSIX-style artifact path validation and is compared only with the already-registered artifact inventory. The reference is never used to open a filesystem path. A valid reference absent from the inventory fails with a sanitized finding; a present reference passes only existence/identity. This check does not read or validate the referenced content, schema, or agent behavior. Existing independent checks may still classify a referenced artifact, and unsupported/unrecognized types remain `not_assessed` under their own rules.
+
+These are narrow optional conventions, not universal manifest support. Omitted fields and inline tool entries without `spec` are inapplicable/not-assessed; malformed structures that claim a reference without a supported string path are `not_assessed` with a reason. Unsafe paths fail without echoing the raw value. Multiple recognized manifests are ambiguous and are not used for cross-reference checks; failed manifest integrity prevents parsing. Results are capped at 1,000 entries; further declarations are `not_assessed` with a bounded-limit reason. Results retain only supported reference family, safe relative path where applicable, state/reason, and path/hash evidence needed to identify the manifest and inventory artifact. The full manifest and tool metadata are not persisted. HTML rendering escapes reference paths. No content is executed and no HTTP/Python/MCP adapter, external endpoint, or service is required. Other manifest conventions remain `not_assessed`.
 
 ## Bounded YAML configuration syntax check (Phase 1.5)
 
@@ -42,7 +56,7 @@ Unknown types, binary/control data, invalid UTF-8, artifacts above 1 MiB, and ar
 
 ## Safety and scope
 
-- This is a static, file-based package preflight, not behavioral agent evaluation or quality certification. Bundle files are the primary input; static checks do not require an HTTP, Python, MCP, or other runtime adapter.
+- This is a static, file-based package preflight, not behavioral agent evaluation or quality certification. Bundle files are the primary input; static checks, including the optional manifest-reference check, do not require an HTTP, Python, MCP, or other runtime adapter.
 - No code, skills, prompts, YAML, schemas as executable definitions, or tools are executed. Only the single explicitly recognized agent manifest may be profiled; other recognized YAML files receive syntax-only validation with parsed values discarded. Tool schemas are parsed only as JSON structure and are not interpreted; recognized JSON files receive syntax-only validation with parsed values discarded. Recognized text files may be read as data for the independent bounded pattern scan.
 - Pattern findings are heuristic and non-exhaustive; they do not establish credential validity. False positives, including placeholders and examples, are possible.
 - No raw matched values, source lines, or snippets are stored or emitted.

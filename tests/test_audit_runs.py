@@ -314,6 +314,255 @@ private_note: DO_NOT_PERSIST_THIS_MANIFEST_CONTENT
     assert "Declared profile fields" in report.text
 
 
+@pytest.mark.parametrize(
+    ("family", "manifest_reference", "reference_path"),
+    [
+        ("prompts.system", "prompts: {system: docs/system.custom}", "docs/system.custom"),
+        ("knowledge[*].path", "knowledge: [{path: docs/knowledge.custom}]", "docs/knowledge.custom"),
+        ("tools[*].spec", "tools: [{spec: tools/search.custom}]", "tools/search.custom"),
+    ],
+)
+@pytest.mark.parametrize("present", [True, False], ids=["present", "missing"])
+def test_manifest_reference_families_check_only_uploaded_inventory(
+    audit_database, family: str, manifest_reference: str, reference_path: str, present: bool
+) -> None:
+    manifest = f"spec:\n  {manifest_reference}\n".encode()
+    files = {"agent.yaml": manifest}
+    kinds = {"agent.yaml": "agent_manifest"}
+    if present:
+        files[reference_path] = b"OPAQUE_REFERENCED_CONTENT_SENTINEL"
+        kinds[reference_path] = "future_payload"
+    encoded_id = register_and_ingest(
+        f"manifest-reference-{family.split('.')[0]}-{present}", files, kinds
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(
+        check
+        for check in run["checks"]
+        if check["check_id"] == "manifest_reference_inventory"
+        and check["reference_family"] == family
+    )
+
+    assert result["outcome"] == ("passed" if present else "failed")
+    assert result["reference_path"] == reference_path
+    manifest_hash = next(
+        check["artifact_sha256"] for check in run["checks"]
+        if check["artifact_path"] == "agent.yaml" and check["check_id"] == "artifact_integrity"
+    )
+    expected_evidence = [{"artifact_path": "agent.yaml", "sha256": manifest_hash}]
+    if present:
+        target_hash = next(
+            check["artifact_sha256"] for check in run["checks"]
+            if check["artifact_path"] == reference_path and check["check_id"] == "artifact_integrity"
+        )
+        expected_evidence.append({"artifact_path": reference_path, "sha256": target_hash})
+        assert "referenced content and behavior were not validated" in result["summary"]
+    else:
+        assert "missing from the uploaded artifact inventory" in result["summary"]
+    assert result["evidence_refs"] == expected_evidence
+    if present:
+        independent = next(
+            check for check in run["checks"]
+            if check["artifact_path"] == reference_path
+            and check["check_id"] == "content_format_not_assessed"
+        )
+        assert independent["outcome"] == "not_assessed"
+    assert "OPAQUE_REFERENCED_CONTENT_SENTINEL" not in json.dumps(run)
+
+
+def test_manifest_duplicate_references_are_checked_without_expanding_content(audit_database) -> None:
+    content = b"spec:\n  knowledge:\n    - path: docs/shared.custom\n    - path: docs/shared.custom\n"
+    encoded_id = register_and_ingest(
+        "duplicate-manifest-references",
+        {"agent.yaml": content, "docs/shared.custom": b"PRIVATE_FILE_CONTENT_SENTINEL"},
+        {"agent.yaml": "agent_manifest", "docs/shared.custom": "future_payload"},
+    )
+
+    run = start_run(encoded_id).json()
+    results = [
+        check for check in run["checks"]
+        if check["check_id"] == "manifest_reference_inventory"
+        and check["reference_family"] == "knowledge[*].path"
+    ]
+
+    assert len(results) == 2
+    assert all(check["outcome"] == "passed" for check in results)
+    assert all(check["reference_path"] == "docs/shared.custom" for check in results)
+    assert "PRIVATE_FILE_CONTENT_SENTINEL" not in json.dumps(run)
+    with Session(audit_database) as session:
+        persisted = session.get(AuditRunRecord, run["run_id"])
+        assert persisted is not None
+        assert "PRIVATE_FILE_CONTENT_SENTINEL" not in json.dumps(persisted.results_json)
+
+
+def test_inline_tools_and_omitted_reference_fields_are_inapplicable(audit_database) -> None:
+    encoded_id = register_and_ingest(
+        "inline-and-omitted-manifest-references",
+        {"agent.yaml": b"spec:\n  tools:\n    - name: inline-tool\n      description: inline only\n"},
+        {"agent.yaml": "agent_manifest"},
+    )
+
+    run = start_run(encoded_id).json()
+    results = {
+        check["reference_family"]: check
+        for check in run["checks"]
+        if check["check_id"] == "manifest_reference_inventory"
+    }
+
+    assert set(results) == {"prompts.system", "knowledge[*].path", "tools[*].spec"}
+    assert all(check["outcome"] == "not_assessed" for check in results.values())
+    assert all(check["applicability"] == "inapplicable" for check in results.values())
+    assert all(check["execution_status"] == "not_run" for check in results.values())
+
+
+@pytest.mark.parametrize(
+    ("reference_structure", "family"),
+    [
+        ("prompts: {system: [unsupported]}", "prompts.system"),
+        ("knowledge: [{path: 7}]", "knowledge[*].path"),
+        ("tools: [{spec: {inline: true}}]", "tools[*].spec"),
+    ],
+)
+def test_malformed_manifest_reference_claims_are_not_assessed(
+    audit_database, reference_structure: str, family: str
+) -> None:
+    encoded_id = register_and_ingest(
+        "malformed-manifest-reference",
+        {"agent.yaml": f"spec:\n  {reference_structure}\n".encode()},
+        {"agent.yaml": "agent_manifest"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(
+        check for check in run["checks"]
+        if check["check_id"] == "manifest_reference_inventory"
+        and check["reference_family"] == family
+    )
+
+    assert result["outcome"] == "not_assessed"
+    assert result["applicability"] == "applicable"
+    assert result["execution_status"] == "not_run"
+    assert result["reference_path"] is None
+
+
+def test_manifest_reference_results_are_bounded(audit_database) -> None:
+    entries = "\n".join(f"    - path: docs/reference-{index}.custom" for index in range(1_001))
+    manifest = f"spec:\n  knowledge:\n{entries}\n".encode()
+    encoded_id = register_and_ingest(
+        "bounded-manifest-reference-results",
+        {"agent.yaml": manifest},
+        {"agent.yaml": "agent_manifest"},
+    )
+
+    run = start_run(encoded_id).json()
+    results = [
+        check for check in run["checks"]
+        if check["check_id"] == "manifest_reference_inventory"
+    ]
+
+    assert len(results) == 1_000
+    assert results[-1]["outcome"] == "not_assessed"
+    assert "count exceeds" in results[-1]["summary"]
+
+
+@pytest.mark.parametrize(
+    ("manifest_path", "expected_reason"),
+    [
+        ("../private/UNSAFE_REFERENCE_SENTINEL", "not a safe canonical relative path"),
+        ("C:/private/UNSAFE_REFERENCE_SENTINEL", "not a safe canonical relative path"),
+        ("folder\\private\\UNSAFE_REFERENCE_SENTINEL", "not a safe canonical relative path"),
+    ],
+)
+def test_unsafe_manifest_reference_is_failed_without_echoing_input(
+    audit_database, manifest_path: str, expected_reason: str
+) -> None:
+    manifest = f"spec:\n  prompts:\n    system: {json.dumps(manifest_path)}\n".encode()
+    encoded_id = register_and_ingest(
+        "unsafe-manifest-reference", {"agent.yaml": manifest}, {"agent.yaml": "agent_manifest"}
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(
+        check for check in run["checks"]
+        if check["check_id"] == "manifest_reference_inventory"
+        and check["reference_family"] == "prompts.system"
+    )
+
+    assert result["outcome"] == "failed"
+    assert result["reference_path"] is None
+    assert expected_reason in result["summary"]
+    assert manifest_path not in json.dumps(run)
+    assert "UNSAFE_REFERENCE_SENTINEL" not in json.dumps(run)
+
+
+def test_manifest_reference_path_is_html_escaped_and_private_data_is_not_persisted(
+    audit_database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reference_path = "docs/<script>alert(1)</script>.custom"
+    manifest = f"spec:\n  prompts:\n    system: {json.dumps(reference_path)}\n  private_note: PRIVATE_MANIFEST_SENTINEL\n".encode()
+    encoded_id = register_and_ingest(
+        "escaped-manifest-reference",
+        {"agent.yaml": manifest},
+        {"agent.yaml": "agent_manifest"},
+    )
+
+    run = start_run(encoded_id).json()
+    report = request("GET", f"/runs/{run['run_id']}/report", headers=auth_headers()).text
+    captured = capsys.readouterr()
+    serialized = json.dumps(run)
+    with Session(audit_database) as session:
+        persisted = session.get(AuditRunRecord, run["run_id"])
+        assert persisted is not None
+        serialized_persisted = json.dumps(persisted.results_json)
+
+    assert "<script>alert(1)</script>.custom" not in report
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;.custom" in report
+    assert reference_path in serialized
+    assert all(
+        "PRIVATE_MANIFEST_SENTINEL" not in output
+        for output in (serialized, serialized_persisted, report, captured.out, captured.err)
+    )
+
+
+def test_multiple_manifests_do_not_run_reference_checks(audit_database) -> None:
+    encoded_id = register_and_ingest(
+        "ambiguous-manifest-references",
+        {
+            "one.agent.yaml": b"spec: {prompts: {system: docs/one.custom}}\n",
+            "alternate.yaml": b"spec: {prompts: {system: docs/two.custom}}\n",
+        },
+        {"one.agent.yaml": "agent_manifest", "alternate.yaml": "agent_manifest"},
+    )
+
+    run = start_run(encoded_id).json()
+
+    assert run["profile"]["status"] == "ambiguous"
+    assert not any(check["check_id"] == "manifest_reference_inventory" for check in run["checks"])
+
+
+def test_manifest_reference_integrity_failure_prevents_reference_parsing(
+    audit_database, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = b"spec: {prompts: {system: docs/hidden.custom}}\n"
+    encoded_id = register_and_ingest(
+        "manifest-reference-integrity-failure",
+        {"agent.yaml": content},
+        {"agent.yaml": "agent_manifest"},
+    )
+    digest = hashlib.sha256(content).hexdigest()
+    (tmp_path / "artifact-store" / "sha256" / digest[:2] / digest).write_bytes(b"corrupt")
+
+    def unexpected_parse(*args, **kwargs):
+        raise AssertionError("Manifest with failed integrity must not be parsed.")
+
+    monkeypatch.setattr("aqa_core.audit.yaml.safe_load", unexpected_parse)
+    run = start_run(encoded_id).json()
+
+    assert run["profile"]["status"] == "not_assessed"
+    assert not any(check["check_id"] == "manifest_reference_inventory" for check in run["checks"])
+
+
 def test_profile_uses_uploaded_values_and_emits_catalog_conflict(audit_database) -> None:
     encoded_id = register_and_ingest(
         "conflicting-profile",

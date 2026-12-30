@@ -12,6 +12,7 @@ from typing import Any
 
 import yaml
 
+from aqa_core.artifact_ingestion import IngestionError, canonical_archive_path
 from aqa_core.contracts import AgentPackage, ArtifactMetadata
 
 
@@ -76,6 +77,7 @@ CREDENTIAL_PATTERN_DETECTOR_IDS = frozenset(
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_MANIFEST_DEPTH = 24
 MAX_MANIFEST_NODES = 10_000
+MAX_MANIFEST_REFERENCE_RESULTS = 1_000
 PROFILE_FIELDS = (
     "name",
     "version",
@@ -287,7 +289,7 @@ def _profile_package(
             ],
         )
 
-    fields, error = _read_manifest_profile(artifact, storage_root)
+    fields, reference_declarations, error = _read_manifest_profile(artifact, storage_root)
     if error is not None:
         profile = _profile_payload(
             {},
@@ -327,6 +329,14 @@ def _profile_package(
             reference,
         )
     ]
+    results.extend(
+        _manifest_reference_results(
+            artifact,
+            reference,
+            reference_declarations,
+            package.artifacts,
+        )
+    )
     if conflicts:
         results.append(
             _manifest_result(
@@ -427,26 +437,177 @@ def _is_agent_manifest(artifact: ArtifactMetadata) -> bool:
 
 def _read_manifest_profile(
     artifact: ArtifactMetadata, storage_root: Path
-) -> tuple[dict[str, Any], str | None]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], str | None]:
     if artifact.size_bytes is None or artifact.size_bytes > MAX_MANIFEST_BYTES:
-        return {}, "Manifest exceeds the 1 MiB size limit."
+        return {}, [], "Manifest exceeds the 1 MiB size limit."
     try:
         content = _read_verified_blob(
             artifact, storage_root, max_bytes=MAX_MANIFEST_BYTES
         )
         document = yaml.safe_load(content.decode("utf-8"))
     except UnicodeDecodeError:
-        return {}, "Manifest is not valid UTF-8."
+        return {}, [], "Manifest is not valid UTF-8."
     except (yaml.YAMLError, RecursionError):
-        return {}, "Manifest YAML could not be parsed safely."
+        return {}, [], "Manifest YAML could not be parsed safely."
     except (OSError, RuntimeError, ValueError):
-        return {}, "Verified manifest bytes could not be safely read."
+        return {}, [], "Verified manifest bytes could not be safely read."
 
     if not isinstance(document, Mapping):
-        return {}, "Manifest root must be a mapping."
+        return {}, [], "Manifest root must be a mapping."
     if not _basic_yaml_tree_is_bounded(document):
-        return {}, "Manifest structure exceeds supported safety limits."
-    return _extract_profile_fields(document), None
+        return {}, [], "Manifest structure exceeds supported safety limits."
+    return (
+        _extract_profile_fields(document),
+        _extract_manifest_references(document),
+        None,
+    )
+
+
+def _extract_manifest_references(document: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Retain only bounded declarations from the three supported manifest fields."""
+    spec = document.get("spec")
+    if "spec" not in document:
+        spec = {}
+    if not isinstance(spec, Mapping):
+        return [
+            {
+                "family": family,
+                "state": "not_assessed",
+                "reason": "Manifest spec is not a mapping; declared references were not assessed.",
+            }
+            for family in ("prompts.system", "knowledge[*].path", "tools[*].spec")
+        ]
+
+    declarations: list[dict[str, Any]] = []
+
+    def add(family: str, state: str, reason: str, raw_path: Any = None) -> None:
+        if len(declarations) >= MAX_MANIFEST_REFERENCE_RESULTS:
+            return
+        declaration: dict[str, Any] = {
+            "family": family,
+            "state": state,
+            "reason": reason,
+        }
+        if raw_path is not None:
+            declaration["raw_path"] = raw_path
+        declarations.append(declaration)
+
+    prompts = spec.get("prompts")
+    if "prompts" not in spec:
+        add("prompts.system", "inapplicable", "No prompts.system path was declared.")
+    elif not isinstance(prompts, Mapping):
+        add("prompts.system", "not_assessed", "Manifest prompts structure is not a mapping.")
+    elif "system" not in prompts:
+        add("prompts.system", "inapplicable", "No prompts.system path was declared.")
+    elif isinstance(prompts["system"], str):
+        add("prompts.system", "declared", "", prompts["system"])
+    else:
+        add("prompts.system", "not_assessed", "Manifest prompts.system is not a string path.")
+
+    for field, family, reference_key in (
+        ("knowledge", "knowledge[*].path", "path"),
+        ("tools", "tools[*].spec", "spec"),
+    ):
+        if field not in spec:
+            add(family, "inapplicable", f"No {field} references were declared.")
+            continue
+        entries = spec[field]
+        if not isinstance(entries, list):
+            add(family, "not_assessed", f"Manifest {field} structure is not a list.")
+            continue
+        if not entries:
+            add(family, "inapplicable", f"No {field} references were declared.")
+            continue
+        for index, entry in enumerate(entries):
+            if (
+                len(declarations) >= MAX_MANIFEST_REFERENCE_RESULTS - 1
+                and index < len(entries) - 1
+            ):
+                declarations.append({
+                    "family": family,
+                    "state": "not_assessed",
+                    "reason": "Manifest reference count exceeds the supported result limit.",
+                })
+                return declarations
+            if not isinstance(entry, Mapping):
+                add(family, "not_assessed", f"Manifest {field} entry is not a mapping.")
+            elif reference_key not in entry:
+                add(family, "inapplicable", f"Manifest {field} entry declares no path reference.")
+            elif isinstance(entry[reference_key], str):
+                add(family, "declared", "", entry[reference_key])
+            else:
+                add(family, "not_assessed", f"Manifest {family} reference is not a string path.")
+
+    return declarations
+
+
+def _manifest_reference_results(
+    manifest: ArtifactMetadata,
+    manifest_reference: dict[str, Any],
+    declarations: list[dict[str, Any]],
+    artifacts: list[ArtifactMetadata],
+) -> list[dict[str, Any]]:
+    """Compare safe relative references to inventory metadata without opening paths."""
+    inventory: dict[str, ArtifactMetadata] = {}
+    for artifact in artifacts:
+        try:
+            canonical = canonical_archive_path(artifact.path)
+        except IngestionError:
+            continue
+        if canonical == artifact.path:
+            inventory[canonical] = artifact
+
+    results: list[dict[str, Any]] = []
+    for declaration in declarations:
+        family = declaration["family"]
+        state = declaration["state"]
+        reference_path: str | None = None
+        matched: ArtifactMetadata | None = None
+        reason = declaration["reason"]
+        if state == "declared":
+            try:
+                reference_path = canonical_archive_path(declaration["raw_path"])
+            except (IngestionError, TypeError):
+                state = "failed"
+                reason = "Declared manifest reference is not a safe canonical relative path."
+            else:
+                matched = inventory.get(reference_path)
+                if matched is None:
+                    state = "failed"
+                    reason = "Declared manifest reference is missing from the uploaded artifact inventory."
+                else:
+                    state = "passed"
+                    reason = (
+                        "Declared manifest reference exists in the uploaded artifact inventory; "
+                        "referenced content and behavior were not validated."
+                    )
+
+        if state == "failed" and reference_path is None:
+            # Unsafe raw values are intentionally never copied into persisted results.
+            result_path = None
+        else:
+            result_path = reference_path
+        evidence_refs = [manifest_reference]
+        if matched is not None:
+            evidence_refs.append({"artifact_path": matched.path, "sha256": matched.sha256})
+        applicability = "inapplicable" if state == "inapplicable" else "applicable"
+        outcome = "not_assessed" if state in {"not_assessed", "inapplicable"} else state
+        results.append(
+            {
+                "artifact_path": manifest.path,
+                "artifact_sha256": manifest.sha256,
+                "check_id": "manifest_reference_inventory",
+                "applicability": applicability,
+                "execution_status": "not_run" if outcome == "not_assessed" else "completed",
+                "outcome": outcome,
+                "evidence_mode": "unavailable" if outcome == "not_assessed" else "supported",
+                "evidence_refs": evidence_refs,
+                "reference_family": family,
+                "reference_path": result_path,
+                "summary": reason,
+            }
+        )
+    return results
 
 
 def _basic_yaml_tree_is_bounded(root: Any) -> bool:

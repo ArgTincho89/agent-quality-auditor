@@ -121,9 +121,16 @@ def render_audit_report(run: dict[str, object]) -> str:
     }
     result_rows = "".join(
         "<tr><td>" + escape(check.get("artifact_path")) + "</td><td>"
+        + escape(check.get("reference_family")) + "</td><td>"
+        + escape(check.get("reference_path")) + "</td><td>"
         + escape(check.get("check_id")) + "</td><td>"
         + "<strong>" + escape(check.get("applicability")) + "</strong><br>"
-        + escape(plan_reasons.get((check.get("artifact_path"), check.get("check_id")))) + "</td><td>"
+        + escape(
+            plan_reasons.get(
+                (check.get("artifact_path"), check.get("check_id")),
+                check.get("summary"),
+            )
+        ) + "</td><td>"
         + escape(check.get("artifact_sha256")) + "</td><td>"
         + escape(check.get("outcome")) + "</td><td>"
         + escape(check.get("evidence_mode")) + "</td><td>"
@@ -134,7 +141,7 @@ def render_audit_report(run: dict[str, object]) -> str:
         for check in checks
     )
     if not result_rows:
-        result_rows = '<tr><td colspan="7">No artifact checks were planned.</td></tr>'
+        result_rows = '<tr><td colspan="9">No artifact checks were planned.</td></tr>'
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -155,7 +162,8 @@ def render_audit_report(run: dict[str, object]) -> str:
         "<dt>Declared capabilities</dt><dd><ul>" + capability_items + "</ul></dd></dl>"
         '<h2>Ordered pipeline</h2><ol aria-label="Audit pipeline">' + pipeline_items + "</ol>"
         + "<h2>Check results</h2><table><caption>Static preflight checks and evidence summaries</caption>"
-        "<thead><tr><th scope=\"col\">Artifact path</th><th scope=\"col\">Check</th>"
+        "<thead><tr><th scope=\"col\">Artifact path</th><th scope=\"col\">Reference family</th>"
+        "<th scope=\"col\">Reference path</th><th scope=\"col\">Check</th>"
         "<th scope=\"col\">Applicability and reason</th><th scope=\"col\">Artifact SHA-256</th>"
         "<th scope=\"col\">Outcome</th>"
         "<th scope=\"col\">Evidence</th>"
