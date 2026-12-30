@@ -103,6 +103,23 @@ def fingerprint_artifacts(artifacts: list[StoredArtifact]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def archive_file_paths(archive: BinaryIO, limits: IngestionLimits) -> list[str]:
+    """List canonical file paths from the ZIP directory; ingest_zip re-validates entries."""
+    try:
+        with zipfile.ZipFile(archive, mode="r") as zipped:
+            members = zipped.infolist()
+    except (zipfile.BadZipFile, OSError, ValueError, struct.error, OverflowError) as error:
+        raise IngestionError("Request body is not a valid ZIP archive.") from error
+    if len(members) > limits.max_entries:
+        raise IngestionLimitError("Archive exceeds the artifact count limit.")
+    archive.seek(0)
+    return [
+        canonical_archive_path(info.orig_filename)
+        for info in members
+        if not info.orig_filename.endswith("/")
+    ]
+
+
 def ingest_zip(
     archive: BinaryIO,
     inventory_paths: list[str],

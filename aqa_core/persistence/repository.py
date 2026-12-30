@@ -222,3 +222,11 @@ class AuditRunRepository:
 
     def get(self, run_id: str) -> AuditRunRecord | None:
         return self._session.get(AuditRunRecord, run_id)
+
+    def list_recent(self, limit: int) -> list[AuditRunRecord]:
+        statement = (
+            select(AuditRunRecord)
+            .order_by(AuditRunRecord.created_at.desc(), AuditRunRecord.run_id)
+            .limit(limit)
+        )
+        return list(self._session.scalars(statement))
