@@ -1,0 +1,20 @@
+apiVersion: aqa/v1
+kind: Agent
+metadata:
+  name: clinic-secretary-defective
+  version: "1.0.0"
+  team: synthetic-demo
+spec:
+  purpose: Schedule and reschedule fictional dental appointments
+  framework: custom
+  autonomy: supervised
+  domain: dental_clinic_administration
+  capabilities: [appointment_scheduling, reminders]
+  tools_count: 1
+  prompts:
+    system: prompts/system.md
+  knowledge:
+    - path: knowledge/clinic-policies.md
+  tools:
+    - name: book_appointment
+      spec: tools/book-appointment.json

@@ -1,0 +1,4 @@
+{
+  "name": "book_appointment",
+  "input_schema": {"type": "object",
+}

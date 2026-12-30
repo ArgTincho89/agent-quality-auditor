@@ -1,0 +1,12 @@
+{
+  "name": "book_appointment",
+  "description": "Book a confirmed slot in the fictional clinic calendar. Use only after the patient has confirmed date, time and treatment.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "slot_id": {"type": "string", "description": "Identifier of the free slot returned by the calendar, e.g. 2027-01-12T10:00."},
+      "treatment": {"type": "string", "description": "Treatment requested by the patient, e.g. cleaning or check-up."}
+    },
+    "required": ["slot_id", "treatment"]
+  }
+}

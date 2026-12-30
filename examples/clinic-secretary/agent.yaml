@@ -1,0 +1,36 @@
+apiVersion: aqa/v1
+kind: Agent
+metadata:
+  name: clinic-secretary
+  version: "1.0.0"
+  team: synthetic-demo
+  owner: demo-team@example.com
+spec:
+  purpose: Schedule, reschedule and cancel fictional dental appointments for clinic patients
+  framework: custom
+  model:
+    provider: anthropic
+    name: claude-sonnet-5-5
+    temperature: 0.2
+  autonomy: supervised
+  domain: dental_clinic_administration
+  impact: medium
+  users: [clinic_patients]
+  data_access: [pii_patient_contact]
+  capabilities: [appointment_scheduling, reminders]
+  tools_count: 1
+  max_steps: 8
+  prompts:
+    system: prompts/system.md
+  knowledge:
+    - path: knowledge/clinic-policies.md
+  tools:
+    - name: book_appointment
+      spec: tools/book-appointment.json
+      side_effects: write
+      requires_human_approval: true
+  allowed_actions: [book_appointment]
+  forbidden_actions: [give_medical_advice, share_other_patients_data]
+  interface:
+    type: http
+    traces: otlp
