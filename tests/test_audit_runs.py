@@ -350,22 +350,25 @@ def test_profile_falls_back_to_explicit_catalog_metadata_without_manifest(audit_
     assert profile["declared_fields"] == ["domain"]
 
 
-def test_unrecognized_yaml_is_not_parsed(audit_database, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_yaml_configuration_syntax_does_not_infer_agent_profile(audit_database) -> None:
     encoded_id = register_and_ingest(
-        "unrecognized-yaml",
-        {"config/settings.yaml": b"metadata: {name: not-an-agent-manifest}\n"},
+        "yaml-config-not-profiled",
+        {
+            "config/settings.yaml": (
+                b"metadata: {name: not-an-agent-manifest}\n"
+                b"spec: {domain: inferred-domain}\n"
+            )
+        },
         {"config/settings.yaml": "configuration"},
     )
 
-    def unexpected_parse(*args, **kwargs):
-        raise AssertionError("Unrecognized YAML must not be parsed.")
-
-    monkeypatch.setattr("aqa_core.audit.yaml.safe_load", unexpected_parse)
-    profile = start_run(encoded_id).json()["profile"]
+    run = start_run(encoded_id).json()
+    profile = run["profile"]
 
     assert profile["source"] == "catalog_metadata"
     assert profile["name"] is None
     assert profile["domain"] == "generic-test-domain"
+    assert sum(check["check_id"] == "yaml_syntax" for check in run["checks"]) == 1
 
 
 def test_multiple_recognized_manifests_are_ambiguous_and_not_parsed(
@@ -825,6 +828,235 @@ def test_json_values_are_not_returned_persisted_rendered_or_printed(
     assert credential_scan["outcome"] == "passed"
     assert "findings" not in credential_scan
     assert all(sentinel not in output for output in outputs)
+
+
+def test_recognized_yaml_configuration_is_syntax_only_and_discards_values(
+    audit_database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sentinel = "YAML_CONTENT_SENTINEL"
+    content = (
+        "metadata:\n"
+        f"  name: {sentinel}\n"
+        "spec:\n"
+        "  domain: inferred-domain\n"
+        f"private_value: {sentinel}\n"
+    ).encode()
+    encoded_id = register_and_ingest(
+        "yaml-syntax-discarded-values",
+        {"config/settings.yaml": content},
+        {"config/settings.yaml": "configuration"},
+        catalog_manifest={"domain": "catalog-domain"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "yaml_syntax")
+    with Session(audit_database) as session:
+        persisted = session.get(AuditRunRecord, run["run_id"])
+        assert persisted is not None
+        serialized_persisted = json.dumps(persisted.results_json)
+    report = request(
+        "GET", f"/runs/{run['run_id']}/report", headers=auth_headers()
+    ).text
+    stdout = capsys.readouterr()
+
+    assert result["outcome"] == "passed"
+    assert "parsed values were discarded" in result["summary"]
+    assert run["profile"]["source"] == "catalog_metadata"
+    assert run["profile"]["name"] is None
+    assert run["profile"]["domain"] == "catalog-domain"
+    assert all(
+        sentinel not in output
+        for output in (
+            json.dumps(run),
+            serialized_persisted,
+            report,
+            stdout.out,
+            stdout.err,
+        )
+    )
+
+
+def test_explicit_yaml_media_type_is_recognized(audit_database) -> None:
+    encoded_id = register_and_ingest(
+        "yaml-syntax-media-type",
+        {"config/settings.data": b"enabled: true\n"},
+        {"config/settings.data": "configuration"},
+        media_types={"config/settings.data": "application/yaml; charset=utf-8"},
+    )
+
+    run = start_run(encoded_id).json()
+
+    result = next(check for check in run["checks"] if check["check_id"] == "yaml_syntax")
+    assert result["artifact_path"] == "config/settings.data"
+    assert result["outcome"] == "passed"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"settings: [unterminated\n",
+        b"settings: {mode: first}\n---\nsettings: {mode: second}\n",
+        b"!!python/object/apply:os.system ['synthetic-only']\n",
+    ],
+)
+def test_invalid_multidocument_and_python_tag_yaml_fail_generically(
+    audit_database, content: bytes
+) -> None:
+    encoded_id = register_and_ingest(
+        "yaml-syntax-invalid",
+        {"config/settings.yml": content},
+        {"config/settings.yml": "config"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "yaml_syntax")
+
+    assert result["outcome"] == "failed"
+    assert result["summary"] == "Recognized YAML artifact has invalid or unsupported syntax."
+    assert result["error"] == "YAML syntax validation failed."
+    assert content.decode("utf-8") not in json.dumps(run)
+
+
+def test_invalid_utf8_yaml_is_not_assessed(audit_database) -> None:
+    encoded_id = register_and_ingest(
+        "yaml-syntax-invalid-utf8",
+        {"config/settings.yaml": b"enabled: \xff\xfe\n"},
+        {"config/settings.yaml": "configuration"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "yaml_syntax")
+
+    assert result["outcome"] == "not_assessed"
+    assert result["execution_status"] == "not_run"
+    assert result["summary"] == (
+        "Recognized YAML artifact is not valid UTF-8; syntax was not assessed."
+    )
+
+
+def test_oversized_yaml_is_not_parsed(audit_database, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aqa_core.audit import MAX_YAML_SYNTAX_BYTES
+
+    content = b"".join(
+        hashlib.sha256(index.to_bytes(4, "big")).digest()
+        for index in range((MAX_YAML_SYNTAX_BYTES + 32) // 32)
+    )
+    encoded_id = register_and_ingest(
+        "yaml-syntax-oversized",
+        {"config/settings.yaml": content},
+        {"config/settings.yaml": "configuration"},
+    )
+
+    def unexpected_parse(*args, **kwargs):
+        raise AssertionError("Oversized YAML must not be parsed.")
+
+    monkeypatch.setattr("aqa_core.audit.yaml.safe_load", unexpected_parse)
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "yaml_syntax")
+
+    assert result["outcome"] == "not_assessed"
+    assert result["execution_status"] == "not_run"
+    assert "1 MiB" in result["summary"]
+
+
+def test_yaml_values_outside_bounded_tree_are_not_assessed(audit_database) -> None:
+    content = ("root: " + "[" * 30 + "value" + "]" * 30 + "\n").encode()
+    encoded_id = register_and_ingest(
+        "yaml-syntax-unbounded-tree",
+        {"config/settings.yaml": content},
+        {"config/settings.yaml": "configuration"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "yaml_syntax")
+
+    assert result["outcome"] == "not_assessed"
+    assert result["execution_status"] == "not_run"
+    assert result["summary"] == (
+        "Recognized YAML artifact exceeds supported structure limits; syntax was not assessed."
+    )
+
+
+def test_unrecognized_yaml_like_opaque_content_is_not_parsed(
+    audit_database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    encoded_id = register_and_ingest(
+        "yaml-like-opaque-content",
+        {"config/settings.custom": b"metadata: {name: must-not-be-inferred}\n"},
+        {"config/settings.custom": "configuration"},
+    )
+
+    def unexpected_parse(*args, **kwargs):
+        raise AssertionError("Unrecognized opaque content must not be parsed as YAML.")
+
+    monkeypatch.setattr("aqa_core.audit.yaml.safe_load", unexpected_parse)
+    run = start_run(encoded_id).json()
+
+    assert not any(check["check_id"] == "yaml_syntax" for check in run["checks"])
+    assert run["profile"]["source"] == "catalog_metadata"
+    assert run["profile"]["name"] is None
+    assert any(
+        check["check_id"] == "content_format_not_assessed"
+        and check["outcome"] == "not_assessed"
+        for check in run["checks"]
+    )
+
+
+def test_selected_agent_manifest_is_profiled_once_without_yaml_syntax_check(
+    audit_database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aqa_core import audit
+
+    original_safe_load = audit.yaml.safe_load
+    parse_count = 0
+
+    def counting_safe_load(*args, **kwargs):
+        nonlocal parse_count
+        parse_count += 1
+        return original_safe_load(*args, **kwargs)
+
+    monkeypatch.setattr("aqa_core.audit.yaml.safe_load", counting_safe_load)
+    encoded_id = register_and_ingest(
+        "yaml-manifest-single-profile",
+        {"agent.yaml": b"metadata: {name: synthetic-manifest}\n"},
+        {"agent.yaml": "configuration"},
+    )
+
+    run = start_run(encoded_id).json()
+
+    assert parse_count == 1
+    assert [
+        check["check_id"]
+        for check in run["checks"]
+        if check["artifact_path"] == "agent.yaml"
+        and check["check_id"] in {"agent_manifest_profile", "yaml_syntax"}
+    ] == ["agent_manifest_profile"]
+
+
+def test_yaml_integrity_failure_prevents_syntax_parse(
+    audit_database, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = b"enabled: true\n"
+    encoded_id = register_and_ingest(
+        "yaml-syntax-integrity-failure",
+        {"config/settings.yaml": content},
+        {"config/settings.yaml": "configuration"},
+    )
+    digest = hashlib.sha256(content).hexdigest()
+    blob = tmp_path / "artifact-store" / "sha256" / digest[:2] / digest
+    blob.write_bytes(b"corrupt YAML bytes")
+
+    def unexpected_check(*args, **kwargs):
+        raise AssertionError("YAML syntax check must not run after integrity failure.")
+
+    monkeypatch.setattr("aqa_core.audit._check_yaml_syntax", unexpected_check)
+    run = start_run(encoded_id).json()
+    integrity = next(check for check in run["checks"] if check["check_id"] == "artifact_integrity")
+    syntax = next(check for check in run["checks"] if check["check_id"] == "yaml_syntax")
+
+    assert integrity["outcome"] == "failed"
+    assert syntax["outcome"] == "not_assessed"
+    assert syntax["execution_status"] == "not_run"
 
 
 def test_unknown_kinds_and_extensions_are_not_assessed(audit_database) -> None:

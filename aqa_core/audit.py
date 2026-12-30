@@ -43,6 +43,12 @@ TEXT_ARTIFACT_MEDIA_TYPES = {
     "application/x-yaml",
     "application/yaml",
 }
+YAML_SYNTAX_MEDIA_TYPES = {
+    "application/x-yaml",
+    "application/yaml",
+    "text/x-yaml",
+    "text/yaml",
+}
 TEXT_ARTIFACT_BASENAMES = {
     ".bashrc",
     ".dockerignore",
@@ -55,6 +61,7 @@ TEXT_ARTIFACT_BASENAMES = {
 }
 MAX_CREDENTIAL_SCAN_BYTES = 1024 * 1024
 MAX_JSON_SYNTAX_BYTES = 1024 * 1024
+MAX_YAML_SYNTAX_BYTES = 1024 * 1024
 CREDENTIAL_PATTERN_CATALOG_VERSION = "1.0"
 CREDENTIAL_PATTERNS = (
     ("private_key_pem_begin", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----")),
@@ -147,6 +154,27 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
             )
         else:
             checks.append(_check_credential_patterns(artifact, storage_root, reference))
+
+        yaml_candidate = next(
+            (
+                candidate
+                for candidate in candidates
+                if candidate["check_id"] == "yaml_syntax"
+            ),
+            None,
+        )
+        if yaml_candidate is not None:
+            if integrity["outcome"] != "passed":
+                checks.append(
+                    _not_assessed(
+                        artifact,
+                        "yaml_syntax",
+                        "YAML content was not inspected because artifact integrity did not pass.",
+                        reference,
+                    )
+                )
+            else:
+                checks.append(_check_yaml_syntax(artifact, storage_root, reference))
 
     profile, manifest_checks = _profile_package(package, storage_root, integrity_by_path)
     checks.extend(manifest_checks)
@@ -416,13 +444,13 @@ def _read_manifest_profile(
 
     if not isinstance(document, Mapping):
         return {}, "Manifest root must be a mapping."
-    if not _manifest_tree_is_bounded(document):
+    if not _basic_yaml_tree_is_bounded(document):
         return {}, "Manifest structure exceeds supported safety limits."
     return _extract_profile_fields(document), None
 
 
-def _manifest_tree_is_bounded(root: Mapping[Any, Any]) -> bool:
-    """Reject non-basic values, cycles, and excessive YAML graph depth or size."""
+def _basic_yaml_tree_is_bounded(root: Any) -> bool:
+    """Accept only basic values in a bounded YAML graph without cycles."""
     active_containers: set[int] = set()
     container_heights: dict[int, int] = {}
     node_count = 0
@@ -558,6 +586,14 @@ def _plan_artifact_checks(artifact: ArtifactMetadata) -> list[dict[str, str]]:
                 "reason": "Artifact kind and extension have no supported content check in this preflight.",
             }
         )
+    if _is_yaml_syntax_artifact(artifact):
+        candidates.append(
+            {
+                "check_id": "yaml_syntax",
+                "applicability": "applicable",
+                "reason": "Artifact suffix or explicit YAML media type identifies configuration text; syntax is checked without interpreting values.",
+            }
+        )
     if _is_recognized_text_artifact(artifact):
         credential_applicability = "applicable"
         credential_reason = (
@@ -580,6 +616,16 @@ def _plan_artifact_checks(artifact: ArtifactMetadata) -> list[dict[str, str]]:
 def _is_json_syntax_artifact(artifact: ArtifactMetadata) -> bool:
     media_type = (artifact.media_type or "").split(";", 1)[0].strip().lower()
     return Path(artifact.path).suffix.lower() == ".json" or media_type == "application/json"
+
+
+def _is_yaml_syntax_artifact(artifact: ArtifactMetadata) -> bool:
+    if _is_agent_manifest(artifact) or artifact.kind.strip().lower() == "tool_schema":
+        return False
+    media_type = (artifact.media_type or "").split(";", 1)[0].strip().lower()
+    return (
+        Path(artifact.path).suffix.lower() in {".yaml", ".yml"}
+        or media_type in YAML_SYNTAX_MEDIA_TYPES
+    )
 
 
 def _is_recognized_text_artifact(artifact: ArtifactMetadata) -> bool:
@@ -843,6 +889,69 @@ def _check_json_syntax(
         "passed",
         "supported",
         "Recognized JSON artifact has valid syntax; parsed values were discarded.",
+        reference,
+    )
+
+
+def _check_yaml_syntax(
+    artifact: ArtifactMetadata, storage_root: Path, reference: dict[str, Any]
+) -> dict[str, Any]:
+    if artifact.size_bytes is None or artifact.size_bytes > MAX_YAML_SYNTAX_BYTES:
+        return _not_assessed(
+            artifact,
+            "yaml_syntax",
+            "Recognized YAML artifact exceeds the 1 MiB syntax-check limit; syntax was not assessed.",
+            reference,
+        )
+    try:
+        content = _read_verified_blob(
+            artifact, storage_root, max_bytes=MAX_YAML_SYNTAX_BYTES
+        )
+    except (OSError, RuntimeError, ValueError):
+        return _not_assessed(
+            artifact,
+            "yaml_syntax",
+            "Verified YAML bytes could not be safely read; syntax was not assessed.",
+            reference,
+        )
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return _not_assessed(
+            artifact,
+            "yaml_syntax",
+            "Recognized YAML artifact is not valid UTF-8; syntax was not assessed.",
+            reference,
+        )
+
+    try:
+        document = yaml.safe_load(text)
+    except (yaml.YAMLError, RecursionError):
+        return _check_result(
+            artifact,
+            "yaml_syntax",
+            "failed",
+            "supported",
+            "Recognized YAML artifact has invalid or unsupported syntax.",
+            reference,
+            error="YAML syntax validation failed.",
+        )
+
+    bounded = _basic_yaml_tree_is_bounded(document)
+    del document
+    if not bounded:
+        return _not_assessed(
+            artifact,
+            "yaml_syntax",
+            "Recognized YAML artifact exceeds supported structure limits; syntax was not assessed.",
+            reference,
+        )
+    return _check_result(
+        artifact,
+        "yaml_syntax",
+        "passed",
+        "supported",
+        "Recognized YAML artifact has valid syntax; parsed values were discarded.",
         reference,
     )
 

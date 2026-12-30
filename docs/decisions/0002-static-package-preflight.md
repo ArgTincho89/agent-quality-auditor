@@ -1,6 +1,6 @@
 # Decision 0002: Static package preflight boundary
 
-**Status:** Implemented as bounded Phase 1.1–1.4 slices · **Date:** 2026-12-30
+**Status:** Implemented as bounded Phase 1.1–1.5 slices · **Date:** 2026-12-30
 
 ## Decision
 
@@ -17,6 +17,12 @@ After integrity passes, the file-first audit also validates UTF-8 JSON syntax fo
 The uploaded bundle is the primary input for static audits. Static profiling and file checks do not require an HTTP, Python, MCP, or other runtime adapter. AQA reads one manifest only when its artifact kind is `agent_manifest`, its basename ends with `.agent.yaml`, or its path is the root-level `agent.yaml` / `agent.yml`. Artifact integrity must pass before parsing. The parser is PyYAML `safe_load`, restricted to 1 MiB, one YAML document, a mapping root, and a bounded basic-value tree. Only `metadata.name/version/team` and `spec.purpose/framework/autonomy/domain/capabilities/tools_count` are retained.
 
 An uploaded manifest takes precedence over catalog JSON metadata. A check result reports disagreements for known fields declared by both sources. Multiple recognized manifests produce an explicit ambiguous/not-assessed result rather than an arbitrary selection. If no recognized manifest exists, the profile uses explicit catalog metadata only. YAML text and unrecognized fields are excluded from persisted run results. Other YAML, Markdown, skills, code, and tool outputs are not parsed for profiling and remain unassessed unless a separate explicit check supports them.
+
+## Bounded YAML configuration syntax check (Phase 1.5)
+
+After integrity passes, the file-first audit validates syntax-only YAML for configuration artifacts that do not match the agent-manifest recognition rules and that have a `.yaml`/`.yml` suffix or an explicit `application/yaml`, `application/x-yaml`, `text/yaml`, or `text/x-yaml` media type. `configuration`/`config` kinds classify these artifacts but do not by themselves authorize parsing an opaque extension. All manifest-recognized files are excluded from this syntax check; the single selected manifest receives its existing profile result, while multiple recognized manifests remain ambiguous and unparsed. `tool_schema` retains its existing JSON-only check.
+
+The check uses only pinned PyYAML `yaml.safe_load`, a 1 MiB per-artifact cap, and the existing depth/node limits for basic YAML values. It accepts a single document; malformed YAML, multi-document input, and rejected Python-specific tags fail with a generic sanitized reason. Oversized files, invalid UTF-8, and values outside the bounded basic structure are `not_assessed`. Parsed values are discarded after the bounded-tree check and are never used for profile inference or included in results, persisted JSON, HTML, stdout, or logs. No custom constructors, `yaml.load`, schema interpretation, or content execution is used. Unknown extensions without an explicit YAML media type remain unparsed.
 
 Runtime adapters remain optional future work for behavior-specific tests, not a prerequisite for file-based audits. Any future invocation requires an explicit safe execution boundary, observable evidence, and a concrete test need.
 
@@ -37,7 +43,7 @@ Unknown types, binary/control data, invalid UTF-8, artifacts above 1 MiB, and ar
 ## Safety and scope
 
 - This is a static, file-based package preflight, not behavioral agent evaluation or quality certification. Bundle files are the primary input; static checks do not require an HTTP, Python, MCP, or other runtime adapter.
-- No code, skills, prompts, YAML, schemas as executable definitions, or tools are executed. Only the single explicitly recognized agent manifest may be parsed for profiling; tool schemas are parsed only as JSON structure and are not interpreted; recognized JSON files receive syntax-only validation with parsed values discarded. Recognized text files may be read as data for the independent bounded pattern scan.
+- No code, skills, prompts, YAML, schemas as executable definitions, or tools are executed. Only the single explicitly recognized agent manifest may be profiled; other recognized YAML files receive syntax-only validation with parsed values discarded. Tool schemas are parsed only as JSON structure and are not interpreted; recognized JSON files receive syntax-only validation with parsed values discarded. Recognized text files may be read as data for the independent bounded pattern scan.
 - Pattern findings are heuristic and non-exhaustive; they do not establish credential validity. False positives, including placeholders and examples, are possible.
 - No raw matched values, source lines, or snippets are stored or emitted.
 - The run makes no external LLM, endpoint, or service calls.
@@ -46,4 +52,4 @@ Unknown types, binary/control data, invalid UTF-8, artifacts above 1 MiB, and ar
 
 ## Verification boundary
 
-The run API is protected by the existing local shared key and uses explicit Alembic migrations; application startup still does not create schema. Audit result JSON already supports profile and check evidence, so Phases 1.2–1.4 required no schema migration. The local implementation and exact verification are recorded in the roadmap. PostgreSQL, CI, and runtime adapters are not included.
+The run API is protected by the existing local shared key and uses explicit Alembic migrations; application startup still does not create schema. Audit result JSON already supports profile and check evidence, so Phases 1.2–1.5 required no schema migration. The local implementation and exact verification are recorded in the roadmap. PostgreSQL, CI, and runtime adapters are not included.
