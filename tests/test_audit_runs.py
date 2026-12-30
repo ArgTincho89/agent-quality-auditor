@@ -105,9 +105,16 @@ def register_and_ingest(
     *,
     domain: str = "generic-test-domain",
     catalog_manifest: dict[str, object] | None = None,
+    media_types: dict[str, str] | None = None,
 ) -> str:
     inventory = [
-        {"path": path, "kind": kinds[path], "media_type": "text/markdown" if path.endswith(".md") else None}
+        {
+            "path": path,
+            "kind": kinds[path],
+            "media_type": (media_types or {}).get(
+                path, "text/markdown" if path.endswith(".md") else None
+            ),
+        }
         for path in files
     ]
     created = request(
@@ -595,6 +602,229 @@ def test_tool_schema_requires_a_top_level_json_object(audit_database) -> None:
     schema_result = run["checks"][1]
     assert schema_result["outcome"] == "failed"
     assert schema_result["summary"] == "Tool schema JSON must have a top-level object."
+    assert [
+        candidate["check_id"] for candidate in run["plan"][0]["checks"]
+    ].count("json_syntax") == 0
+    assert [check["check_id"] for check in run["checks"]].count("json_syntax") == 0
+
+
+def test_recognized_json_syntax_accepts_any_top_level_type(audit_database) -> None:
+    encoded_id = register_and_ingest(
+        "json-syntax-valid-types",
+        {
+            "data/object.json": b'{"value":"JSON_CONTENT_SENTINEL"}',
+            "data/scalar.json": b'"synthetic scalar"',
+            "data/array.json": b'[1, true, null]',
+        },
+        {
+            "data/object.json": "configuration",
+            "data/scalar.json": "configuration",
+            "data/array.json": "configuration",
+        },
+    )
+
+    run = start_run(encoded_id).json()
+    results = {
+        check["artifact_path"]: check
+        for check in run["checks"]
+        if check["check_id"] == "json_syntax"
+    }
+
+    assert set(results) == {
+        "data/object.json",
+        "data/scalar.json",
+        "data/array.json",
+    }
+    assert all(result["outcome"] == "passed" for result in results.values())
+    assert all(
+        result["evidence_refs"] == [
+            {"artifact_path": result["artifact_path"], "sha256": result["artifact_sha256"]}
+        ]
+        for result in results.values()
+    )
+
+
+def test_json_syntax_recognizes_explicit_application_json_media_type(
+    audit_database,
+) -> None:
+    encoded_id = register_and_ingest(
+        "json-syntax-media-type",
+        {"payload/data.blob": b"42"},
+        {"payload/data.blob": "unclassified"},
+        media_types={"payload/data.blob": "application/json; charset=utf-8"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "json_syntax")
+
+    assert result["artifact_path"] == "payload/data.blob"
+    assert result["outcome"] == "passed"
+
+
+def test_malformed_json_fails_with_sanitized_error(audit_database) -> None:
+    content = b'{"payload":"JSON_SYNTAX_SNIPPET_SENTINEL",}'
+    encoded_id = register_and_ingest(
+        "json-syntax-malformed",
+        {"config/settings.json": content},
+        {"config/settings.json": "configuration"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "json_syntax")
+
+    assert result["outcome"] == "failed"
+    assert result["summary"] == "Recognized JSON artifact has invalid JSON syntax."
+    assert result["error"] == "JSON syntax validation failed."
+    assert "JSON_SYNTAX_SNIPPET_SENTINEL" not in json.dumps(run)
+
+
+def test_invalid_utf8_json_is_not_assessed(audit_database) -> None:
+    encoded_id = register_and_ingest(
+        "json-syntax-invalid-utf8",
+        {"config/settings.json": b"\xff\xfe"},
+        {"config/settings.json": "configuration"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "json_syntax")
+
+    assert result["outcome"] == "not_assessed"
+    assert result["execution_status"] == "not_run"
+    assert result["summary"] == (
+        "Recognized JSON artifact is not valid UTF-8; syntax was not assessed."
+    )
+
+
+def test_oversized_json_is_not_assessed_before_parsing(
+    audit_database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aqa_core.audit import MAX_JSON_SYNTAX_BYTES
+
+    encoded_id = register_and_ingest(
+        "json-syntax-oversized",
+        {
+            "config/settings.json": b"".join(
+                hashlib.sha256(index.to_bytes(4, "big")).digest()
+                for index in range((MAX_JSON_SYNTAX_BYTES + 32) // 32)
+            )
+        },
+        {"config/settings.json": "configuration"},
+    )
+
+    def unexpected_parse(*args, **kwargs):
+        raise AssertionError("Oversized JSON must not be parsed.")
+
+    monkeypatch.setattr("aqa_core.audit._read_verified_blob", unexpected_parse)
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "json_syntax")
+
+    assert result["outcome"] == "not_assessed"
+    assert result["execution_status"] == "not_run"
+    assert "1 MiB" in result["summary"]
+
+
+@pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
+def test_non_standard_json_constants_fail_with_generic_error(
+    audit_database, constant: bytes
+) -> None:
+    encoded_id = register_and_ingest(
+        "json-syntax-nonstandard-constant",
+        {"config/settings.json": b'{"value":' + constant + b"}"},
+        {"config/settings.json": "configuration"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "json_syntax")
+
+    assert result["outcome"] == "failed"
+    assert result["error"] == "JSON syntax validation failed."
+    assert constant.decode() not in json.dumps(run)
+
+
+def test_unknown_extension_is_not_parsed_as_json(
+    audit_database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    encoded_id = register_and_ingest(
+        "unknown-json-like-extension",
+        {"payload/data.custom": b"{malformed JSON-like content"},
+        {"payload/data.custom": "future_kind"},
+    )
+
+    def unexpected_parse(*args, **kwargs):
+        raise AssertionError("Unknown extensions must not be parsed as JSON.")
+
+    monkeypatch.setattr("aqa_core.audit._check_json_syntax", unexpected_parse)
+    run = start_run(encoded_id).json()
+
+    assert not any(check["check_id"] == "json_syntax" for check in run["checks"])
+    assert any(
+        check["check_id"] == "content_format_not_assessed"
+        and check["outcome"] == "not_assessed"
+        for check in run["checks"]
+    )
+
+
+def test_json_integrity_failure_prevents_syntax_check(
+    audit_database, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = b'{"value":"synthetic"}'
+    encoded_id = register_and_ingest(
+        "json-syntax-integrity-failure",
+        {"config/settings.json": content},
+        {"config/settings.json": "configuration"},
+    )
+    digest = hashlib.sha256(content).hexdigest()
+    blob = tmp_path / "artifact-store" / "sha256" / digest[:2] / digest
+    blob.write_bytes(b"corrupt JSON bytes")
+
+    def unexpected_check(*args, **kwargs):
+        raise AssertionError("JSON syntax check must not run after integrity failure.")
+
+    monkeypatch.setattr("aqa_core.audit._check_json_syntax", unexpected_check)
+    run = start_run(encoded_id).json()
+    integrity = next(check for check in run["checks"] if check["check_id"] == "artifact_integrity")
+    syntax = next(check for check in run["checks"] if check["check_id"] == "json_syntax")
+
+    assert integrity["outcome"] == "failed"
+    assert syntax["outcome"] == "not_assessed"
+    assert syntax["execution_status"] == "not_run"
+
+
+def test_json_values_are_not_returned_persisted_rendered_or_printed(
+    audit_database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sentinel = "JSON_CONTENT_SENTINEL"
+    encoded_id = register_and_ingest(
+        "json-syntax-discarded-values",
+        {"config/settings.json": json.dumps({"private_value": sentinel}).encode()},
+        {"config/settings.json": "configuration"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "json_syntax")
+    credential_scan = next(
+        check for check in run["checks"] if check["check_id"] == "credential_pattern_scan"
+    )
+    with Session(audit_database) as session:
+        persisted = session.get(AuditRunRecord, run["run_id"])
+        assert persisted is not None
+        serialized_persisted = json.dumps(persisted.results_json)
+    report = request(
+        "GET", f"/runs/{run['run_id']}/report", headers=auth_headers()
+    ).text
+    stdout = capsys.readouterr()
+    outputs = (
+        json.dumps(run),
+        serialized_persisted,
+        report,
+        stdout.out,
+        stdout.err,
+    )
+
+    assert result["outcome"] == "passed"
+    assert credential_scan["outcome"] == "passed"
+    assert "findings" not in credential_scan
+    assert all(sentinel not in output for output in outputs)
 
 
 def test_unknown_kinds_and_extensions_are_not_assessed(audit_database) -> None:
@@ -602,11 +832,11 @@ def test_unknown_kinds_and_extensions_are_not_assessed(audit_database) -> None:
         "unknown-artifact",
         {
             "data/payload.custom": b"opaque content",
-            "tools/future.json": b"not JSON and not declared as a tool schema",
+            "tools/future.payload": b"not JSON and not declared as a tool schema",
         },
         {
             "data/payload.custom": "future_kind",
-            "tools/future.json": "future_kind",
+            "tools/future.payload": "future_kind",
         },
     )
 
@@ -618,7 +848,7 @@ def test_unknown_kinds_and_extensions_are_not_assessed(audit_database) -> None:
         "not_assessed",
         "passed",
         "not_assessed",
-        "passed",
+        "not_assessed",
     ]
     assert run["checks"][1]["applicability"] == "inapplicable"
     assert run["checks"][2]["applicability"] == "inapplicable"

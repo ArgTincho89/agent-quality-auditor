@@ -54,6 +54,7 @@ TEXT_ARTIFACT_BASENAMES = {
     "procfile",
 }
 MAX_CREDENTIAL_SCAN_BYTES = 1024 * 1024
+MAX_JSON_SYNTAX_BYTES = 1024 * 1024
 CREDENTIAL_PATTERN_CATALOG_VERSION = "1.0"
 CREDENTIAL_PATTERNS = (
     ("private_key_pem_begin", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----")),
@@ -119,6 +120,8 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
             )
         elif content_candidate["check_id"] == "markdown_non_empty":
             checks.append(_check_markdown_non_empty(artifact, reference))
+        elif content_candidate["check_id"] == "json_syntax":
+            checks.append(_check_json_syntax(artifact, storage_root, reference))
         else:
             checks.append(_check_tool_schema(artifact, storage_root, reference))
 
@@ -527,6 +530,14 @@ def _plan_artifact_checks(artifact: ArtifactMetadata) -> list[dict[str, str]]:
                 "reason": "The declared artifact kind is tool_schema; only JSON syntax and object shape are checked.",
             }
         )
+    elif _is_json_syntax_artifact(artifact):
+        candidates.append(
+            {
+                "check_id": "json_syntax",
+                "applicability": "applicable",
+                "reason": "Artifact extension or media type identifies JSON; syntax is checked without interpreting values.",
+            }
+        )
     elif (
         kind in MARKDOWN_KINDS
         or media_type in MARKDOWN_MEDIA_TYPES
@@ -564,6 +575,11 @@ def _plan_artifact_checks(artifact: ArtifactMetadata) -> list[dict[str, str]]:
         }
     )
     return candidates
+
+
+def _is_json_syntax_artifact(artifact: ArtifactMetadata) -> bool:
+    media_type = (artifact.media_type or "").split(";", 1)[0].strip().lower()
+    return Path(artifact.path).suffix.lower() == ".json" or media_type == "application/json"
 
 
 def _is_recognized_text_artifact(artifact: ArtifactMetadata) -> bool:
@@ -778,8 +794,61 @@ def _check_tool_schema(
     )
 
 
+def _check_json_syntax(
+    artifact: ArtifactMetadata, storage_root: Path, reference: dict[str, Any]
+) -> dict[str, Any]:
+    if artifact.size_bytes is None or artifact.size_bytes > MAX_JSON_SYNTAX_BYTES:
+        return _not_assessed(
+            artifact,
+            "json_syntax",
+            "Recognized JSON artifact exceeds the 1 MiB syntax-check limit; syntax was not assessed.",
+            reference,
+        )
+    try:
+        content = _read_verified_blob(
+            artifact, storage_root, max_bytes=MAX_JSON_SYNTAX_BYTES
+        )
+    except (OSError, RuntimeError, ValueError):
+        return _not_assessed(
+            artifact,
+            "json_syntax",
+            "Verified JSON bytes could not be safely read; syntax was not assessed.",
+            reference,
+        )
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return _not_assessed(
+            artifact,
+            "json_syntax",
+            "Recognized JSON artifact is not valid UTF-8; syntax was not assessed.",
+            reference,
+        )
+
+    try:
+        json.loads(text, parse_constant=_reject_non_json_constant)
+    except (ValueError, RecursionError):
+        return _check_result(
+            artifact,
+            "json_syntax",
+            "failed",
+            "supported",
+            "Recognized JSON artifact has invalid JSON syntax.",
+            reference,
+            error="JSON syntax validation failed.",
+        )
+    return _check_result(
+        artifact,
+        "json_syntax",
+        "passed",
+        "supported",
+        "Recognized JSON artifact has valid syntax; parsed values were discarded.",
+        reference,
+    )
+
+
 def _reject_non_json_constant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
+    raise ValueError("Invalid JSON constant.")
 
 
 def _read_verified_blob(

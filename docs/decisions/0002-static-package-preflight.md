@@ -1,12 +1,16 @@
 # Decision 0002: Static package preflight boundary
 
-**Status:** Implemented as bounded Phase 1.1–1.3 slices · **Date:** 2026-12-30
+**Status:** Implemented as bounded Phase 1.1–1.4 slices · **Date:** 2026-12-30
 
 ## Decision
 
 For an already ingested package version, AQA creates a synchronous, persisted preflight run that connects explicit metadata profiling, check planning, deterministic checks, and JSON/HTML reporting. The first run record stores its package/version reference, state/outcome, timestamp, and serialized pipeline/check evidence.
 
 The initial checks are deliberately limited to content-addressed blob integrity (hash and size) for every inventory entry, non-empty bytes for recognized Markdown/skill/documentation artifacts, and UTF-8 JSON plus top-level object validation only for artifacts explicitly declared with kind `tool_schema`. Unsupported content remains `not_assessed`; no capabilities are inferred from prompt or skill contents.
+
+## Bounded JSON syntax check (Phase 1.4)
+
+After integrity passes, the file-first audit also validates UTF-8 JSON syntax for artifacts recognized by a `.json` suffix or explicit `application/json` media type, except artifacts with kind `tool_schema`, which retain only their existing syntax-and-object check. The syntax-only check uses the Python standard-library `json` module and has a 1 MiB per-artifact cap. Any valid top-level JSON type passes; schemas and values are not interpreted, and parsed values are discarded. Malformed JSON and non-standard constants (`NaN`, `Infinity`, `-Infinity`) fail with a generic sanitized error. Oversized files and invalid UTF-8 remain `not_assessed`. Unknown extensions are never parsed as JSON. Evidence retains the relative artifact path and hash; no content or parser snippets are persisted or emitted. Credential-pattern scanning remains independent.
 
 ## File-first profile extension (Phase 1.2)
 
@@ -32,8 +36,8 @@ Unknown types, binary/control data, invalid UTF-8, artifacts above 1 MiB, and ar
 
 ## Safety and scope
 
-- This is a static, file-based package preflight, not behavioral agent evaluation or quality certification.
-- No code, skills, prompts, YAML, schemas as executable definitions, or tools are executed. Only the single explicitly recognized agent manifest may be parsed for profiling; tool schemas are parsed only as JSON structure and are not interpreted. Recognized text files may be read as data for the bounded pattern scan.
+- This is a static, file-based package preflight, not behavioral agent evaluation or quality certification. Bundle files are the primary input; static checks do not require an HTTP, Python, MCP, or other runtime adapter.
+- No code, skills, prompts, YAML, schemas as executable definitions, or tools are executed. Only the single explicitly recognized agent manifest may be parsed for profiling; tool schemas are parsed only as JSON structure and are not interpreted; recognized JSON files receive syntax-only validation with parsed values discarded. Recognized text files may be read as data for the independent bounded pattern scan.
 - Pattern findings are heuristic and non-exhaustive; they do not establish credential validity. False positives, including placeholders and examples, are possible.
 - No raw matched values, source lines, or snippets are stored or emitted.
 - The run makes no external LLM, endpoint, or service calls.
@@ -42,4 +46,4 @@ Unknown types, binary/control data, invalid UTF-8, artifacts above 1 MiB, and ar
 
 ## Verification boundary
 
-The run API is protected by the existing local shared key and uses explicit Alembic migrations; application startup still does not create schema. Audit result JSON already supports profile and check evidence, so Phases 1.2 and 1.3 required no schema migration. The local implementation and exact verification are recorded in the roadmap. PostgreSQL, CI, and runtime adapters are not included.
+The run API is protected by the existing local shared key and uses explicit Alembic migrations; application startup still does not create schema. Audit result JSON already supports profile and check evidence, so Phases 1.2–1.4 required no schema migration. The local implementation and exact verification are recorded in the roadmap. PostgreSQL, CI, and runtime adapters are not included.
