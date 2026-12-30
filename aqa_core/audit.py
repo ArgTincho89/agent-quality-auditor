@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from aqa_core.contracts import AgentPackage, ArtifactMetadata
 
@@ -14,19 +18,35 @@ from aqa_core.contracts import AgentPackage, ArtifactMetadata
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 MARKDOWN_KINDS = {"markdown", "skill", "documentation"}
 MARKDOWN_MEDIA_TYPES = {"text/markdown", "text/x-markdown"}
+MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_MANIFEST_DEPTH = 24
+MAX_MANIFEST_NODES = 10_000
+PROFILE_FIELDS = (
+    "name",
+    "version",
+    "team",
+    "purpose",
+    "framework",
+    "autonomy",
+    "domain",
+    "capabilities",
+    "tools_count",
+)
+STRING_PROFILE_FIELDS = set(PROFILE_FIELDS) - {"capabilities", "tools_count"}
 
 
 def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, Any]:
     """Profile declared metadata, plan applicable checks, then run them safely."""
-    profile = _profile_package(package)
     plan: list[dict[str, Any]] = []
     checks: list[dict[str, Any]] = []
+    integrity_by_path: dict[str, dict[str, Any]] = {}
 
     for artifact in package.artifacts:
         candidates = _plan_artifact_checks(artifact)
         plan.append({"artifact_path": artifact.path, "checks": candidates})
         reference = {"artifact_path": artifact.path, "sha256": artifact.sha256}
         integrity = _check_integrity(artifact, storage_root, reference)
+        integrity_by_path[artifact.path] = integrity
         checks.append(integrity)
 
         content_candidate = candidates[1]
@@ -39,6 +59,8 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
                     reference,
                 )
             )
+        elif content_candidate["check_id"] == "agent_manifest_profile":
+            continue
         elif integrity["outcome"] != "passed":
             checks.append(
                 _not_assessed(
@@ -53,6 +75,9 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
         else:
             checks.append(_check_tool_schema(artifact, storage_root, reference))
 
+    profile, manifest_checks = _profile_package(package, storage_root, integrity_by_path)
+    checks.extend(manifest_checks)
+
     outcomes = {check["outcome"] for check in checks}
     if "failed" in outcomes:
         overall_outcome = "failed"
@@ -61,12 +86,12 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
     else:
         overall_outcome = "inconclusive"
 
-    domain = profile["domain"] or "not declared"
+    domain = "declared" if "domain" in profile["declared_fields"] else "not declared"
     pipeline = [
         {
             "stage_id": "profile",
             "state": "completed",
-            "summary": f"Profile uses explicit package metadata; domain: {domain}.",
+            "summary": f"Profile source: {profile['source']}; domain: {domain}.",
         },
         {
             "stage_id": "plan",
@@ -95,29 +120,314 @@ def build_audit_results(package: AgentPackage, storage_root: Path) -> dict[str, 
     }
 
 
-def _profile_package(package: AgentPackage) -> dict[str, Any]:
-    """Use only explicitly declared package/manifest metadata, never artifact text."""
-    manifest_metadata = dict(package.manifest.model_extra or {}) if package.manifest else {}
-    package_metadata = dict(package.model_extra or {})
+def _profile_package(
+    package: AgentPackage,
+    storage_root: Path,
+    integrity_by_path: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Prefer one verified uploaded manifest; otherwise use explicit catalog metadata."""
+    recognized = [artifact for artifact in package.artifacts if _is_agent_manifest(artifact)]
+    if not recognized:
+        fields = _catalog_profile_fields(package)
+        profile = _profile_payload(
+            fields,
+            source="catalog_metadata",
+            status="assessed" if fields else "not_assessed",
+            artifact_path=None,
+        )
+        return profile, []
 
-    def declared(name: str) -> Any:
-        if name in manifest_metadata:
-            return manifest_metadata[name]
-        return package_metadata.get(name)
+    if len(recognized) > 1:
+        references = [
+            {"artifact_path": artifact.path, "sha256": artifact.sha256}
+            for artifact in recognized
+        ]
+        profile = _profile_payload(
+            {},
+            source="ambiguous_uploaded_manifests",
+            status="ambiguous",
+            artifact_path=None,
+            artifact_paths=[artifact.path for artifact in recognized],
+        )
+        return profile, [
+            {
+                "check_id": "agent_manifest_profile",
+                "applicability": "applicable",
+                "execution_status": "not_run",
+                "outcome": "not_assessed",
+                "evidence_mode": "unavailable",
+                "evidence_refs": references,
+                "summary": "Multiple recognized agent manifests are present; no manifest was selected.",
+                "error": "Manifest selection is ambiguous.",
+            }
+        ]
 
-    domain_value = declared("domain")
-    domain = domain_value if isinstance(domain_value, str) else None
-    capabilities_value = declared("capabilities")
-    capabilities = (
-        [value for value in capabilities_value if isinstance(value, str)]
-        if isinstance(capabilities_value, list)
-        else []
+    artifact = recognized[0]
+    integrity = integrity_by_path[artifact.path]
+    reference = {"artifact_path": artifact.path, "sha256": artifact.sha256}
+    if integrity["outcome"] != "passed":
+        return (
+            _profile_payload(
+                {},
+                source="uploaded_manifest",
+                status="not_assessed",
+                artifact_path=artifact.path,
+            ),
+            [
+                _manifest_result(
+                    artifact,
+                    "not_assessed",
+                    "Manifest was not inspected because artifact integrity did not pass.",
+                    "Manifest integrity verification is required before parsing.",
+                    reference,
+                    evidence_mode="unavailable",
+                    execution_status="not_run",
+                )
+            ],
+        )
+
+    fields, error = _read_manifest_profile(artifact, storage_root)
+    if error is not None:
+        profile = _profile_payload(
+            {},
+            source="uploaded_manifest",
+            status="failed",
+            artifact_path=artifact.path,
+        )
+        return profile, [
+            _manifest_result(
+                artifact,
+                "failed",
+                "Uploaded agent manifest could not be safely profiled.",
+                error,
+                reference,
+            )
+        ]
+
+    catalog_fields = _catalog_profile_fields(package)
+    conflicts = sorted(
+        field
+        for field in fields.keys() & catalog_fields.keys()
+        if fields[field] != catalog_fields[field]
     )
-    return {
-        "domain": domain,
-        "capabilities": capabilities,
-        "source": "explicit manifest/package metadata only",
+    profile = _profile_payload(
+        fields,
+        source="uploaded_manifest",
+        status="assessed",
+        artifact_path=artifact.path,
+        metadata_conflicts=conflicts,
+    )
+    results = [
+        _manifest_result(
+            artifact,
+            "passed",
+            "Verified uploaded manifest parsed; only documented profile fields were retained.",
+            None,
+            reference,
+        )
+    ]
+    if conflicts:
+        results.append(
+            _manifest_result(
+                artifact,
+                "failed",
+                "Uploaded manifest conflicts with catalog metadata for: " + ", ".join(conflicts) + ".",
+                "Uploaded manifest values take precedence; conflicting catalog declarations remain visible.",
+                reference,
+                check_id="manifest_metadata_conflict",
+            )
+        )
+    return profile, results
+
+
+def _profile_payload(
+    fields: dict[str, Any],
+    *,
+    source: str,
+    status: str,
+    artifact_path: str | None,
+    artifact_paths: list[str] | None = None,
+    metadata_conflicts: list[str] | None = None,
+) -> dict[str, Any]:
+    profile: dict[str, Any] = {
+        **{field: fields.get(field) for field in PROFILE_FIELDS},
+        "declared_fields": [field for field in PROFILE_FIELDS if field in fields],
+        "source": source,
+        "status": status,
+        "artifact_path": artifact_path,
+        "metadata_conflicts": metadata_conflicts or [],
     }
+    if artifact_paths is not None:
+        profile["artifact_paths"] = artifact_paths
+    return profile
+
+
+def _catalog_profile_fields(package: AgentPackage) -> dict[str, Any]:
+    """Read only known fields explicitly present in catalog JSON metadata."""
+    sources = [
+        dict(package.manifest.model_extra or {}) if package.manifest else {},
+        dict(package.model_extra or {}),
+    ]
+    fields: dict[str, Any] = {}
+    for source in sources:
+        for field, value in _extract_profile_fields(source).items():
+            fields.setdefault(field, value)
+    return fields
+
+
+def _extract_profile_fields(document: Mapping[str, Any]) -> dict[str, Any]:
+    metadata = document.get("metadata")
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    spec = document.get("spec")
+    spec = spec if isinstance(spec, Mapping) else {}
+    result: dict[str, Any] = {}
+    for field in PROFILE_FIELDS:
+        if field in {"name", "version", "team"}:
+            value = metadata.get(field, document.get(field))
+        elif field in {"purpose", "framework", "autonomy"}:
+            value = spec.get(field, document.get(field))
+        else:
+            value = spec.get(field, document.get(field))
+        normalized = _normalize_profile_value(field, value)
+        if normalized is not None:
+            result[field] = normalized
+    return result
+
+
+def _normalize_profile_value(field: str, value: Any) -> Any | None:
+    if field in STRING_PROFILE_FIELDS:
+        if field == "version" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = str(value)
+        return value if isinstance(value, str) and value.strip() and len(value) <= 512 else None
+    if field == "capabilities":
+        if not isinstance(value, list) or len(value) > 100:
+            return None
+        if all(
+            isinstance(item, str) and item.strip() and len(item) <= 256
+            for item in value
+        ):
+            return value
+        return None
+    if field == "tools_count":
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    return None
+
+
+def _is_agent_manifest(artifact: ArtifactMetadata) -> bool:
+    """Recognize only explicit manifest kinds and the documented filename conventions."""
+    if artifact.kind.strip().lower() == "agent_manifest":
+        return True
+    parts = artifact.path.split("/")
+    basename = parts[-1].lower()
+    return basename.endswith(".agent.yaml") or (
+        len(parts) == 1 and basename in {"agent.yaml", "agent.yml"}
+    )
+
+
+def _read_manifest_profile(
+    artifact: ArtifactMetadata, storage_root: Path
+) -> tuple[dict[str, Any], str | None]:
+    if artifact.size_bytes is None or artifact.size_bytes > MAX_MANIFEST_BYTES:
+        return {}, "Manifest exceeds the 1 MiB size limit."
+    try:
+        content = _read_verified_blob(
+            artifact, storage_root, max_bytes=MAX_MANIFEST_BYTES
+        )
+        document = yaml.safe_load(content.decode("utf-8"))
+    except UnicodeDecodeError:
+        return {}, "Manifest is not valid UTF-8."
+    except (yaml.YAMLError, RecursionError):
+        return {}, "Manifest YAML could not be parsed safely."
+    except (OSError, RuntimeError, ValueError):
+        return {}, "Verified manifest bytes could not be safely read."
+
+    if not isinstance(document, Mapping):
+        return {}, "Manifest root must be a mapping."
+    if not _manifest_tree_is_bounded(document):
+        return {}, "Manifest structure exceeds supported safety limits."
+    return _extract_profile_fields(document), None
+
+
+def _manifest_tree_is_bounded(root: Mapping[Any, Any]) -> bool:
+    """Reject non-basic values, cycles, and excessive YAML graph depth or size."""
+    active_containers: set[int] = set()
+    container_heights: dict[int, int] = {}
+    node_count = 0
+
+    def visit(value: Any, depth: int) -> bool:
+        nonlocal node_count
+        if depth > MAX_MANIFEST_DEPTH:
+            return False
+        node_count += 1
+        if node_count > MAX_MANIFEST_NODES:
+            return False
+        if isinstance(value, Mapping) or isinstance(value, list):
+            identity = id(value)
+            if identity in active_containers:
+                return False
+            if identity in container_heights:
+                return depth + container_heights[identity] <= MAX_MANIFEST_DEPTH
+            active_containers.add(identity)
+            max_child_height = -1
+            if isinstance(value, Mapping):
+                for key, item in value.items():
+                    if not isinstance(key, str) or not visit(key, depth + 1):
+                        active_containers.remove(identity)
+                        return False
+                    if not visit(item, depth + 1):
+                        active_containers.remove(identity)
+                        return False
+                    if isinstance(item, (Mapping, list)):
+                        max_child_height = max(
+                            max_child_height, container_heights[id(item)]
+                        )
+            else:
+                for item in value:
+                    if not visit(item, depth + 1):
+                        active_containers.remove(identity)
+                        return False
+                    if isinstance(item, (Mapping, list)):
+                        max_child_height = max(
+                            max_child_height, container_heights[id(item)]
+                        )
+            height = max_child_height + 1 if max_child_height >= 0 else 0
+            active_containers.remove(identity)
+            container_heights[identity] = height
+            return depth + height <= MAX_MANIFEST_DEPTH
+        return (
+            value is None
+            or isinstance(value, (str, bool, int))
+            or (isinstance(value, float) and math.isfinite(value))
+        )
+
+    return visit(root, 0)
+
+
+def _manifest_result(
+    artifact: ArtifactMetadata,
+    outcome: str,
+    summary: str,
+    error: str | None,
+    reference: dict[str, Any],
+    *,
+    check_id: str = "agent_manifest_profile",
+    evidence_mode: str = "supported",
+    execution_status: str = "completed",
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "artifact_path": artifact.path,
+        "artifact_sha256": artifact.sha256,
+        "check_id": check_id,
+        "applicability": "applicable",
+        "execution_status": execution_status,
+        "outcome": outcome,
+        "evidence_mode": evidence_mode,
+        "evidence_refs": [reference],
+        "summary": summary,
+    }
+    if error is not None:
+        result["error"] = error
+    return result
 
 
 def _plan_artifact_checks(artifact: ArtifactMetadata) -> list[dict[str, str]]:
@@ -131,7 +441,15 @@ def _plan_artifact_checks(artifact: ArtifactMetadata) -> list[dict[str, str]]:
     kind = artifact.kind.strip().lower()
     media_type = (artifact.media_type or "").split(";", 1)[0].strip().lower()
     suffix = Path(artifact.path).suffix.lower()
-    if kind == "tool_schema":
+    if _is_agent_manifest(artifact):
+        candidates.append(
+            {
+                "check_id": "agent_manifest_profile",
+                "applicability": "applicable",
+                "reason": "Artifact kind or exact filename convention identifies an agent manifest; only documented profile fields are read.",
+            }
+        )
+    elif kind == "tool_schema":
         candidates.append(
             {
                 "check_id": "tool_schema_json_object",
@@ -289,7 +607,9 @@ def _reject_non_json_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant: {value}")
 
 
-def _read_verified_blob(artifact: ArtifactMetadata, storage_root: Path) -> bytes:
+def _read_verified_blob(
+    artifact: ArtifactMetadata, storage_root: Path, *, max_bytes: int | None = None
+) -> bytes:
     """Read a supported artifact only after resolving its validated storage key."""
     if (
         artifact.sha256 is None
@@ -303,7 +623,14 @@ def _read_verified_blob(artifact: ArtifactMetadata, storage_root: Path) -> bytes
     resolved.relative_to(root)
     if candidate.is_symlink() or not resolved.is_file():
         raise OSError("Unavailable blob")
-    content = resolved.read_bytes()
+    if max_bytes is not None and (
+        artifact.size_bytes is None or artifact.size_bytes > max_bytes
+    ):
+        raise ValueError("Blob exceeds the supported read limit")
+    with resolved.open("rb") as stored_file:
+        content = stored_file.read(max_bytes + 1) if max_bytes is not None else stored_file.read()
+    if max_bytes is not None and len(content) > max_bytes:
+        raise ValueError("Blob exceeds the supported read limit")
     if len(content) != artifact.size_bytes or hashlib.sha256(content).hexdigest() != artifact.sha256:
         raise ValueError("Blob changed after integrity verification")
     return content

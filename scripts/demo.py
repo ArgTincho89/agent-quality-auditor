@@ -44,14 +44,18 @@ def demo_bundles() -> list[tuple[dict[str, object], dict[str, bytes]]]:
                 "manifest": {"domain": "software_development", "synthetic": True},
             },
             {
+                "agent.yaml": (
+                    b"metadata:\n  name: synthetic-software-agent\n  version: '1.0.0'\n"
+                    b"  team: demo\nspec:\n  purpose: Review synthetic code examples\n"
+                    b"  framework: local\n  autonomy: supervised\n"
+                    b"  domain: software_development\n  capabilities: [review, summarize]\n"
+                    b"  tools_count: 1\n"
+                ),
                 "skills/code-review/SKILL.md": (
                     b"# Synthetic review skill\nReview supplied examples and summarize findings.\n"
                 ),
                 "instructions/review.md": (
                     b"# Demo instructions\nUse only the synthetic input provided for this demo.\n"
-                ),
-                "config/agent.yaml": (
-                    b"name: synthetic-software-agent\nmode: demonstration\n"
                 ),
                 "tools/search.schema.json": (
                     b'{"name":"search","type":"object","properties":{"query":{"type":"string"}}}'
@@ -69,14 +73,18 @@ def demo_bundles() -> list[tuple[dict[str, object], dict[str, bytes]]]:
                 },
             },
             {
+                "agent.yaml": (
+                    b"metadata:\n  name: synthetic-dental-secretary\n  version: '1.0.0'\n"
+                    b"  team: demo\nspec:\n  purpose: Schedule fictional appointments\n"
+                    b"  framework: local\n  autonomy: supervised\n"
+                    b"  domain: dental_clinic_administration\n"
+                    b"  capabilities: [schedule, answer_questions]\n  tools_count: 1\n"
+                ),
                 "skills/appointments/SKILL.md": (
                     b"# Synthetic appointment skill\nUse a fictional schedule for this demonstration.\n"
                 ),
                 "policies/clinic.md": (
                     b"# Synthetic clinic policy\nRefer scheduling questions to clinic staff.\n"
-                ),
-                "config/assistant.yaml": (
-                    b"name: synthetic-dental-secretary\nmode: demonstration\n"
                 ),
                 "tools/availability.schema.json": (
                     b'{"name":"check_availability","type":"object","properties":{"day":{"type":"string"}}}'
@@ -101,6 +109,8 @@ def artifact_kind(path: str) -> str:
         return "skill"
     if path.endswith(".md"):
         return "documentation"
+    if path == "agent.yaml":
+        return "agent_manifest"
     if path.endswith(".yaml"):
         return "configuration"
     return "tool_schema"
@@ -195,9 +205,30 @@ async def exercise_api(api, token: str, artifact_directory: Path) -> None:
                 ):
                     raise RuntimeError("Artifact hash, metadata, or stored blob did not verify.")
 
+            run_response = await client.post(
+                f"/packages/{package_id}/versions/{version}/runs", headers=headers
+            )
+            if run_response.status_code != 201:
+                raise RuntimeError("Static package preflight did not complete successfully.")
+            run = run_response.json()
+            expected_manifest_path = "agent.yaml"
+            if (
+                run["profile"].get("source") != "uploaded_manifest"
+                or run["profile"].get("artifact_path") != expected_manifest_path
+            ):
+                raise RuntimeError("Audit profile was not derived from the uploaded agent manifest.")
+            report = await client.get(f"/runs/{run['run_id']}/report", headers=headers)
+            if (
+                report.status_code != 200
+                or "uploaded_manifest" not in report.text
+                or expected_manifest_path not in report.text
+            ):
+                raise RuntimeError("Static report did not identify its file-derived profile source.")
+
             print(
                 f"{package_id}@{version}: {len(files)} artifacts; "
-                f"fingerprint {fingerprint}; registration/upload/retrieval OK"
+                f"fingerprint {fingerprint}; file profile {expected_manifest_path}; "
+                "registration/upload/retrieval/preflight OK"
             )
 
 

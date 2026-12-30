@@ -84,11 +84,15 @@ def package_payload(
     artifacts: list[dict[str, object]],
     *,
     domain: str = "generic-test-domain",
+    catalog_manifest: dict[str, object] | None = None,
 ) -> dict[str, object]:
     return {
         "package_id": package_id,
         "version": "1.0",
-        "manifest": {"domain": domain, "capabilities": ["declared-capability"]},
+        "manifest": catalog_manifest or {
+            "domain": domain,
+            "capabilities": ["declared-capability"],
+        },
         "artifacts": artifacts,
     }
 
@@ -99,6 +103,7 @@ def register_and_ingest(
     kinds: dict[str, str],
     *,
     domain: str = "generic-test-domain",
+    catalog_manifest: dict[str, object] | None = None,
 ) -> str:
     inventory = [
         {"path": path, "kind": kinds[path], "media_type": "text/markdown" if path.endswith(".md") else None}
@@ -108,7 +113,9 @@ def register_and_ingest(
         "POST",
         "/packages",
         headers=auth_headers(),
-        json_body=package_payload(package_id, inventory, domain=domain),
+        json_body=package_payload(
+            package_id, inventory, domain=domain, catalog_manifest=catalog_manifest
+        ),
     )
     assert created.status_code == 201, created.text
     encoded_id = quote(package_id, safe="")
@@ -158,9 +165,20 @@ def test_happy_path_persists_ordered_preflight_and_renders_html(
     assert run["overall_state"] == "completed"
     assert run["overall_outcome"] == "inconclusive"
     assert run["profile"] == {
+        "name": None,
+        "version": None,
+        "team": None,
+        "purpose": None,
+        "framework": None,
+        "autonomy": None,
         "domain": "generic-test-domain",
         "capabilities": ["declared-capability"],
-        "source": "explicit manifest/package metadata only",
+        "tools_count": None,
+        "declared_fields": ["domain", "capabilities"],
+        "source": "catalog_metadata",
+        "status": "assessed",
+        "artifact_path": None,
+        "metadata_conflicts": [],
     }
     assert [stage["stage_id"] for stage in run["pipeline"]] == [
         "profile",
@@ -212,7 +230,271 @@ def test_happy_path_persists_ordered_preflight_and_renders_html(
     assert "Applicability and reason" in report.text
     assert "not_assessed" in report.text
     assert "Static package preflight only" in report.text
+    assert "Profile source" in report.text
     assert not list(tmp_path.glob("**/*.py"))
+
+
+def test_uploaded_agent_manifest_drives_profile_without_persisting_content(audit_database) -> None:
+    manifest = b"""metadata:
+  name: synthetic-agent
+  version: 2.1
+  team: quality
+spec:
+  purpose: Review synthetic examples
+  framework: local
+  autonomy: supervised
+  domain: software_development
+  capabilities: [review, summarize]
+  tools_count: 2
+private_note: DO_NOT_PERSIST_THIS_MANIFEST_CONTENT
+"""
+    encoded_id = register_and_ingest(
+        "uploaded-manifest-profile",
+        {"agent.yaml": manifest, "docs/guide.md": b"Synthetic guide."},
+        {"agent.yaml": "configuration", "docs/guide.md": "documentation"},
+        catalog_manifest={"domain": "software_development"},
+    )
+
+    response = start_run(encoded_id)
+    run = response.json()
+    profile = run["profile"]
+
+    assert response.status_code == 201
+    assert profile["source"] == "uploaded_manifest"
+    assert profile["artifact_path"] == "agent.yaml"
+    assert profile["status"] == "assessed"
+    assert profile["name"] == "synthetic-agent"
+    assert profile["version"] == "2.1"
+    assert profile["team"] == "quality"
+    assert profile["purpose"] == "Review synthetic examples"
+    assert profile["framework"] == "local"
+    assert profile["autonomy"] == "supervised"
+    assert profile["domain"] == "software_development"
+    assert profile["capabilities"] == ["review", "summarize"]
+    assert profile["tools_count"] == 2
+    assert profile["declared_fields"] == [
+        "name", "version", "team", "purpose", "framework", "autonomy",
+        "domain", "capabilities", "tools_count",
+    ]
+    assert profile["metadata_conflicts"] == []
+    assert "DO_NOT_PERSIST_THIS_MANIFEST_CONTENT" not in json.dumps(run)
+    assert "endpoint" not in json.dumps(run).lower()
+    with Session(audit_database) as session:
+        persisted = session.get(AuditRunRecord, run["run_id"])
+        assert persisted is not None
+        assert "DO_NOT_PERSIST_THIS_MANIFEST_CONTENT" not in json.dumps(
+            persisted.results_json
+        )
+    report = request("GET", f"/runs/{run['run_id']}/report", headers=auth_headers())
+    assert "uploaded_manifest" in report.text
+    assert "agent.yaml" in report.text
+    assert "Declared profile fields" in report.text
+
+
+def test_profile_uses_uploaded_values_and_emits_catalog_conflict(audit_database) -> None:
+    encoded_id = register_and_ingest(
+        "conflicting-profile",
+        {"profiles/primary.agent.yaml": b"spec:\n  domain: uploaded-domain\n"},
+        {"profiles/primary.agent.yaml": "unclassified"},
+        catalog_manifest={"domain": "catalog-domain"},
+    )
+
+    run = start_run(encoded_id).json()
+
+    assert run["profile"]["domain"] == "uploaded-domain"
+    assert run["profile"]["metadata_conflicts"] == ["domain"]
+    conflict = next(
+        check for check in run["checks"]
+        if check["check_id"] == "manifest_metadata_conflict"
+    )
+    assert conflict["outcome"] == "failed"
+    assert "domain" in conflict["summary"]
+
+
+def test_profile_falls_back_to_explicit_catalog_metadata_without_manifest(audit_database) -> None:
+    encoded_id = register_and_ingest(
+        "catalog-profile-fallback",
+        {"notes/readme.txt": b"No profiling information in this text."},
+        {"notes/readme.txt": "opaque"},
+        catalog_manifest={"domain": "declared-catalog-domain"},
+    )
+
+    profile = start_run(encoded_id).json()["profile"]
+
+    assert profile["source"] == "catalog_metadata"
+    assert profile["domain"] == "declared-catalog-domain"
+    assert profile["artifact_path"] is None
+    assert profile["declared_fields"] == ["domain"]
+
+
+def test_unrecognized_yaml_is_not_parsed(audit_database, monkeypatch: pytest.MonkeyPatch) -> None:
+    encoded_id = register_and_ingest(
+        "unrecognized-yaml",
+        {"config/settings.yaml": b"metadata: {name: not-an-agent-manifest}\n"},
+        {"config/settings.yaml": "configuration"},
+    )
+
+    def unexpected_parse(*args, **kwargs):
+        raise AssertionError("Unrecognized YAML must not be parsed.")
+
+    monkeypatch.setattr("aqa_core.audit.yaml.safe_load", unexpected_parse)
+    profile = start_run(encoded_id).json()["profile"]
+
+    assert profile["source"] == "catalog_metadata"
+    assert profile["name"] is None
+    assert profile["domain"] == "generic-test-domain"
+
+
+def test_multiple_recognized_manifests_are_ambiguous_and_not_parsed(
+    audit_database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    encoded_id = register_and_ingest(
+        "ambiguous-manifests",
+        {
+            "one.agent.yaml": b"metadata: {name: first}\n",
+            "alternate.yaml": b"metadata: {name: second}\n",
+        },
+        {"one.agent.yaml": "configuration", "alternate.yaml": "agent_manifest"},
+    )
+
+    def unexpected_parse(*args, **kwargs):
+        raise AssertionError("Ambiguous manifest content must not be parsed.")
+
+    monkeypatch.setattr("aqa_core.audit.yaml.safe_load", unexpected_parse)
+    run = start_run(encoded_id).json()
+
+    assert run["profile"]["status"] == "ambiguous"
+    assert run["profile"]["source"] == "ambiguous_uploaded_manifests"
+    assert run["profile"]["artifact_paths"] == ["one.agent.yaml", "alternate.yaml"]
+    assert run["profile"]["declared_fields"] == []
+    result = next(check for check in run["checks"] if check["check_id"] == "agent_manifest_profile")
+    assert result["outcome"] == "not_assessed"
+    assert result["execution_status"] == "not_run"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_error"),
+    [
+        (b"metadata: [unterminated\n", "Manifest YAML could not be parsed safely."),
+        (
+            b"metadata: {name: first}\n---\nmetadata: {name: second}\n",
+            "Manifest YAML could not be parsed safely.",
+        ),
+        (
+            b"!!python/object/apply:os.system ['echo unsafe']\n",
+            "Manifest YAML could not be parsed safely.",
+        ),
+        (b"- not\n- a\n- mapping\n", "Manifest root must be a mapping."),
+    ],
+)
+def test_unsafe_or_invalid_manifest_documents_fail_with_sanitized_reason(
+    audit_database, content: bytes, expected_error: str
+) -> None:
+    encoded_id = register_and_ingest(
+        "invalid-manifest",
+        {"agent.yml": content},
+        {"agent.yml": "configuration"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "agent_manifest_profile")
+
+    assert run["profile"]["status"] == "failed"
+    assert result["outcome"] == "failed"
+    assert result["error"] == expected_error
+    assert content.decode("utf-8", errors="ignore") not in json.dumps(run)
+
+
+@pytest.mark.parametrize("manifest_kind", ["deep", "aliases"])
+def test_excessive_manifest_nesting_or_aliases_is_rejected(
+    audit_database, manifest_kind: str
+) -> None:
+    if manifest_kind == "deep":
+        content = ("root: " + "[" * 30 + "value" + "]" * 30 + "\n").encode()
+    else:
+        aliases = ", ".join("*base" for _ in range(10_050))
+        content = f"base: &base [value]\nitems: [{aliases}]\n".encode()
+    encoded_id = register_and_ingest(
+        f"bounded-manifest-{manifest_kind}",
+        {"agent.yaml": content},
+        {"agent.yaml": "agent_manifest"},
+    )
+
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "agent_manifest_profile")
+
+    assert result["outcome"] == "failed"
+    assert result["error"] == "Manifest structure exceeds supported safety limits."
+
+
+def test_over_size_manifest_is_rejected_before_yaml_parse(
+    audit_database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aqa_core.audit import MAX_MANIFEST_BYTES
+
+    incompressible_content = b"".join(
+        hashlib.sha256(index.to_bytes(4, "big")).digest()
+        for index in range((MAX_MANIFEST_BYTES + 32) // 32)
+    )
+    encoded_id = register_and_ingest(
+        "oversize-manifest",
+        {"agent.yaml": incompressible_content},
+        {"agent.yaml": "agent_manifest"},
+    )
+
+    def unexpected_parse(*args, **kwargs):
+        raise AssertionError("Oversize manifest must not be parsed.")
+
+    monkeypatch.setattr("aqa_core.audit.yaml.safe_load", unexpected_parse)
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "agent_manifest_profile")
+
+    assert result["outcome"] == "failed"
+    assert result["error"] == "Manifest exceeds the 1 MiB size limit."
+
+
+@pytest.mark.parametrize("blob_state", ["missing", "corrupt"])
+def test_manifest_integrity_failure_prevents_yaml_parse(
+    audit_database, tmp_path, monkeypatch: pytest.MonkeyPatch, blob_state: str
+) -> None:
+    encoded_id = register_and_ingest(
+        f"manifest-integrity-{blob_state}",
+        {"agent.yaml": b"metadata: {name: synthetic}\n"},
+        {"agent.yaml": "agent_manifest"},
+    )
+    digest = hashlib.sha256(b"metadata: {name: synthetic}\n").hexdigest()
+    blob = tmp_path / "artifact-store" / "sha256" / digest[:2] / digest
+    if blob_state == "missing":
+        blob.unlink()
+    else:
+        blob.write_bytes(b"corrupt manifest bytes")
+
+    def unexpected_parse(*args, **kwargs):
+        raise AssertionError("Manifest with failed integrity must not be parsed.")
+
+    monkeypatch.setattr("aqa_core.audit.yaml.safe_load", unexpected_parse)
+    run = start_run(encoded_id).json()
+    result = next(check for check in run["checks"] if check["check_id"] == "agent_manifest_profile")
+
+    assert run["profile"]["status"] == "not_assessed"
+    assert result["outcome"] == "not_assessed"
+    assert result["execution_status"] == "not_run"
+
+
+def test_missing_manifest_fields_remain_unknown(audit_database) -> None:
+    encoded_id = register_and_ingest(
+        "partial-manifest",
+        {"manifest.agent.yaml": b"metadata: {name: partial-agent}\n"},
+        {"manifest.agent.yaml": "unclassified"},
+    )
+
+    profile = start_run(encoded_id).json()["profile"]
+
+    assert profile["name"] == "partial-agent"
+    assert profile["domain"] is None
+    assert profile["capabilities"] is None
+    assert profile["tools_count"] is None
+    assert profile["declared_fields"] == ["name"]
 
 
 @pytest.mark.parametrize("blob_state", ["missing", "mismatched"])

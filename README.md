@@ -2,7 +2,7 @@
 
 ## Current foundation
 
-The API exposes an unauthenticated `GET /health` and shared-key-protected catalog, ingestion, and static preflight run endpoints. The Phase 1.1 slice connects explicit metadata profiling, check planning, deterministic package checks, and JSON/HTML results for already ingested packages. This is a package preflight, not behavioral agent evaluation; full adapter execution, live progress, and a dashboard remain unimplemented. See [PLAN_DESARROLLO_AQA.md](PLAN_DESARROLLO_AQA.md) for phase status and limits.
+The API exposes an unauthenticated `GET /health` and shared-key-protected catalog, ingestion, and static preflight run endpoints. Phase 1.2 adds bounded profiling from one explicitly recognized agent manifest in an ingested bundle. Bundle files are the primary input for static audits; no HTTP, Python, or MCP runtime adapter is needed for this work. This remains a file-based preflight, not behavioral agent evaluation; optional behavior-test adapters, live progress, and a dashboard remain unimplemented. See [PLAN_DESARROLLO_AQA.md](PLAN_DESARROLLO_AQA.md) for phase status and limits.
 
 Requires Python 3.12 or newer. `requirements.txt` pins the direct project dependencies; it is not a complete transitive lock file.
 
@@ -50,7 +50,7 @@ The transport choice is provisional: files may use arbitrary extensions and are 
 
 Limits must be positive integers within implementation ceilings. Blob files use `sha256/<first-two-hex>/<full-sha256>` keys under `AQA_ARTIFACT_DIR` (default `data/artifacts/`); archive paths are never used as filesystem paths. Keep any custom storage directory outside the repository or Git-ignored. The archive is streamed into a size-capped temporary file. Database writes happen only after blob storage succeeds. If the database transaction subsequently fails, unreferenced content-addressed blobs may remain as harmless orphans; no database row points to an unstored blob. Local databases, default artifact data, temporary files, environment files, and Python caches are ignored by Git.
 
-## Static package preflight (Phase 1.1)
+## Static package preflight (Phase 1.1–1.2)
 
 After a package version has been ingested, create a synchronous static preflight run:
 
@@ -66,9 +66,13 @@ GET  /runs/{run_id}/report
 
 All three routes require the same `X-AQA-API-Key` shared local key. Run JSON contains the ordered `profile` → `plan` → `deterministic_checks` → `report` stages, applicability reasons, per-artifact check results, and path/hash evidence references. The HTML endpoint renders the same persisted snapshot as a simple accessible report.
 
-Checks verify each content-addressed blob's hash and size, check that recognized Markdown/skill/documentation artifacts are non-empty, and parse only artifacts explicitly declared with kind `tool_schema` as UTF-8 JSON with a top-level object. Unknown content is reported as `not_assessed`. Profiling uses only explicitly declared package/manifest domain and capability metadata.
+Checks verify each content-addressed blob's hash and size, check that recognized Markdown/skill/documentation artifacts are non-empty, and parse only artifacts explicitly declared with kind `tool_schema` as UTF-8 JSON with a top-level object. Unknown content is reported as `not_assessed`.
 
-No package code, skills, prompts, YAML, or tools are executed; no external LLM, endpoint, or service is called. A passed preflight is not a verdict on agent behavior or a quality certification. This slice has no background worker, live progress, or full UI dashboard; those remain future work.
+For file-derived profiling, AQA recognizes only `kind == "agent_manifest"`, a basename ending in `.agent.yaml`, or a root-level `agent.yaml` / `agent.yml`. It verifies artifact integrity before reading the manifest and applies a 1 MiB cap, `yaml.safe_load`, single-document YAML parsing, a mapping-root requirement, and bounded structure checks. It extracts only `metadata.name/version/team` and `spec.purpose/framework/autonomy/domain/capabilities/tools_count`. The profile records the source, relative artifact path, status, and declared fields; unrecognized content and absent fields stay unknown. A second recognized manifest is reported as ambiguous. The YAML text and unrecognized fields are not included in the run result or database.
+
+One uploaded manifest takes precedence over catalog JSON metadata. A conflict result is emitted for any known field declared differently in both sources. When no recognized file manifest exists, profiling falls back only to explicit catalog metadata; it never infers a profile from Markdown or other artifacts.
+
+No package code, skills, prompts, YAML, or tools are executed; no external LLM, endpoint, or service is called. Only the single recognized manifest is parsed as data; other YAML/configuration files remain unassessed. A passed preflight is not a verdict on agent behavior or a quality certification. Static file audits do not need an execution adapter. An adapter is optional future work for behavior-specific tests and must have explicit safe execution boundaries before any invocation. Live progress and a full UI dashboard also remain future work.
 
 ## Run local checks
 
@@ -80,7 +84,7 @@ py scripts/checks.py
 
 The same script can be run with `python scripts/checks.py` where `py` is not available. Tests use HTTPX's in-process ASGI transport and do not require a running server. No CI workflow is configured; the provider-specific workflow remains undecided.
 
-## Run the Phase 0 acceptance demo
+## Run the synthetic acceptance demo
 
 From the project root, run:
 
@@ -88,12 +92,12 @@ From the project root, run:
 py scripts/demo.py
 ```
 
-The demo explicitly migrates an isolated temporary SQLite database from `base` to `head`, then registers, uploads, and retrieves synthetic software-development and dental-clinic-secretary bundles through the API in-process. It prints each package ID/version, artifact count, verified fingerprint, and success result; it never prints artifact contents or the ephemeral API token. A nonzero exit indicates a migration, API, artifact, or hash verification failure.
+The demo explicitly migrates an isolated temporary SQLite database from `base` to `head`, then registers, uploads, and retrieves synthetic software-development and dental-clinic-secretary bundles through the API in-process. It also starts a static preflight and verifies that the report profile source is the uploaded `agent.yaml` file. It prints each package ID/version, artifact count, verified fingerprint, and success result; it never prints artifact contents or the ephemeral API token. A nonzero exit indicates a migration, API, artifact, profile-source, or hash verification failure.
 
 The temporary database, blob directory, and high-entropy API token are isolated for the run; environment values are restored and temporary files are removed on success or failure. Work stays under the Git-ignored project `data/` directory. The demo binds no port, starts no external service, and does not access the default database or blob store. Artifacts remain opaque and are not evaluated or executed.
 
-This acceptance covers only the local Phase 0 foundation. The later Phase 1.1 static package preflight does not mean AQA's audit product is complete: behavioral agent evaluation, adapter execution, live progress, and a full user-facing dashboard are not implemented. Malware, secret, and PII scanning are also not implemented. See the [Phase 0 decision report](docs/decisions/0001-phase-zero-foundation.md), [static preflight decision](docs/decisions/0002-static-package-preflight.md), and [roadmap](PLAN_DESARROLLO_AQA.md) for accepted decisions and limits.
+The demo covers the local foundation and the bounded Phase 1.2 file-profile slice; it does not mean AQA's audit product or Phase 1 is complete. Behavioral agent evaluation, execution adapters, live progress, and a full user-facing dashboard are not implemented. Malware, secret, and PII scanning are also not implemented. See the [Phase 0 decision report](docs/decisions/0001-phase-zero-foundation.md), [static preflight decision](docs/decisions/0002-static-package-preflight.md), and [roadmap](PLAN_DESARROLLO_AQA.md) for accepted decisions and limits.
 
 Latest local verification and the PostgreSQL integration status are recorded in [PLAN_DESARROLLO_AQA.md](PLAN_DESARROLLO_AQA.md).
 
-Next recommended milestone: **adapter contract and first safe execution mode**. Define invocation, side-effect limits, and observable evidence before connecting an agent; later work should add visible progress and linked results. The Phase 1.1 preflight is static and is not behavioral evaluation. The ZIP transport, path safety rules, and limit defaults remain provisional v1 decisions. Protected catalog, ingestion, and run operations use only the provisional local shared key. Keep the service bound to localhost and do not expose it over a network.
+Next recommended milestone: **select and implement the next narrowly scoped file-based checks from bundle contents**. Define what evidence each check needs and leave unsupported files `not_assessed`. Consider an adapter only when a specific behavioral test requires invocation, and define explicit safe execution boundaries first. Phase 1 remains incomplete; the current static audit is not behavioral evaluation. The ZIP transport, path safety rules, and limit defaults remain provisional v1 decisions. Protected catalog, ingestion, and run operations use only the provisional local shared key. Keep the service bound to localhost and do not expose it over a network.

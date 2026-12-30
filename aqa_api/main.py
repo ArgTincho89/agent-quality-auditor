@@ -82,7 +82,7 @@ def render_audit_report(run: dict[str, object]) -> str:
         and isinstance(plan, list)
         and isinstance(checks, list)
     )
-    capabilities = profile.get("capabilities", [])
+    capabilities = profile.get("capabilities") or []
     capability_items = "".join(f"<li>{escape(value)}</li>" for value in capabilities)
     if not capability_items:
         capability_items = "<li>None declared</li>"
@@ -121,6 +121,12 @@ def render_audit_report(run: dict[str, object]) -> str:
         "<dt>Version</dt><dd>" + escape(run.get("version")) + "</dd>"
         "<dt>Run</dt><dd>" + escape(run.get("run_id")) + "</dd>"
         "<dt>Outcome</dt><dd>" + escape(run.get("overall_outcome")) + "</dd>"
+        "<dt>Profile source</dt><dd>" + escape(profile.get("source")) + "</dd>"
+        "<dt>Profile status</dt><dd>" + escape(profile.get("status")) + "</dd>"
+        "<dt>Profile artifact</dt><dd>" + escape(profile.get("artifact_path")) + "</dd>"
+        "<dt>Declared profile fields</dt><dd>"
+        + escape(", ".join(profile.get("declared_fields", [])))
+        + "</dd>"
         "<dt>Domain</dt><dd>" + escape(profile.get("domain")) + "</dd>"
         "<dt>Declared capabilities</dt><dd><ul>" + capability_items + "</ul></dd></dl>"
         '<h2>Ordered pipeline</h2><ol aria-label="Audit pipeline">' + pipeline_items + "</ol>"
