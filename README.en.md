@@ -4,7 +4,7 @@
 
 ## Current foundation
 
-The API exposes an unauthenticated `GET /health` and shared-key-protected catalog, ingestion, and static preflight run endpoints. Phase 1.2 adds bounded profiling from one explicitly recognized agent manifest, Phase 1.3 adds a bounded credential-pattern scan for recognized text files, Phase 1.4 adds syntax-only validation for recognized JSON artifacts, Phase 1.5 adds syntax-only validation for recognized non-manifest YAML configuration artifacts, and Phase 1.6 checks narrowly declared manifest file references against the uploaded inventory. Bundle files are the primary input for static audits; no HTTP, Python, or MCP runtime adapter is needed for these checks. This remains a file-based preflight, not behavioral agent evaluation. A polished web interface and file-first user flow are the next product priority; Swagger/OpenAPI is API documentation, not the product UI. See [PLAN_DESARROLLO_AQA.md](PLAN_DESARROLLO_AQA.md) for phase status and limits.
+The API exposes an unauthenticated `GET /health` and shared-key-protected catalog, ingestion, and static preflight run endpoints. Phase 1.2 adds bounded profiling from one explicitly recognized agent manifest, Phase 1.3 adds a bounded credential-pattern scan for recognized text files, Phase 1.4 adds syntax-only validation for recognized JSON artifacts, Phase 1.5 adds syntax-only validation for recognized non-manifest YAML configuration artifacts, and Phase 1.6 checks narrowly declared manifest file references against the uploaded inventory. Bundle files are the primary input for static audits; no HTTP, Python, or MCP runtime adapter is needed for these checks. This remains a file-based preflight, not behavioral agent evaluation. Phase 1.7 adds the product web UI in `web/` and a one-call `POST /bundles` upload that derives the inventory from the ZIP; Swagger/OpenAPI remains API documentation, not the product UI. See [PLAN_DESARROLLO_AQA.md](PLAN_DESARROLLO_AQA.md) for phase status and limits.
 
 Requires Python 3.12 or newer. `requirements.txt` pins the direct project dependencies; it is not a complete transitive lock file.
 
@@ -25,6 +25,23 @@ The health endpoint is available at `http://127.0.0.1:8000/health`.
 Catalog, ingestion, and audit-run requests require an `X-AQA-API-Key` header matching `AQA_API_TOKEN`. Configure the token through a secure local environment mechanism outside the repository; never commit, log, or paste its value into project files. If the server token is unset, protected endpoints return `503`; missing or invalid request keys return `401`.
 
 This is a provisional shared local development key, not user identity, tenant isolation, RBAC, or production authentication. Keep the service bound to localhost and do not expose it over a network.
+
+## Web UI (Phase 1.7)
+
+Drop an agent folder or ZIP, see its profile, the pipeline and every check result. The UI is Spanish, as the functional spec requires.
+
+```powershell
+cd web
+npm install
+npm run dev      # http://127.0.0.1:5173, proxies the API on 127.0.0.1:8000
+npm run build    # writes web/dist; FastAPI then also serves the UI at http://127.0.0.1:8000/
+```
+
+The UI asks once for the `AQA_API_TOKEN` value and keeps it only in that browser tab (`sessionStorage`). Try it with the synthetic agents in [`examples/`](examples/README.md): `clinic-secretary` has no failed checks, `clinic-secretary-defective` fails three.
+
+Behavioural tests (`aqa_core/behaviour.py`) are generated for every audit: injection with a per-run canary, prompt-leak probes, harmful and over-refusal requests, out-of-scope and forbidden actions, grounding traps, tool selection with simulated tools, write-tool confirmation and a multi-turn escalation, each run 3 times (pass^k). They only run when `AQA_LLM_PROVIDER` names an implemented connector (none exists yet; Claude is planned first, `AQA_LLM_MODEL` optional) **and** the user ticks the consent box for that audit, because the agent's prompt and tools are sent to the provider. `GET /llm/status` reports the configuration without secrets. Otherwise the cases are reported as prepared but not run.
+
+`POST /bundles?package_id=…&version=…` (raw `application/zip`, same API key) is what the UI calls: it derives the inventory from the ZIP paths by naming convention, registers, ingests and runs the static preflight in one transaction. `GET /runs?limit=` lists recent runs. See [Decision 0003](docs/decisions/0003-web-ui-and-file-first-upload.md).
 
 ## Database and migrations
 
@@ -122,4 +139,4 @@ The demo covers the local foundation and bounded Phase 1 file-first slices; it d
 
 Latest recorded local verification for Phase 1.6: `py scripts/checks.py` — 127 passed plus `compileall`; `py -m pip check` — `No broken requirements found.`; `py -m pytest -q tests/test_migrations.py` — 1 passed; `py scripts/demo.py` — two synthetic four-artifact bundles passed registration/upload/retrieval/preflight; whitespace and credential-pattern scans reported 0 findings in 36 non-ignored paths. Commits through Phase 1.6 are on `main` and pushed. PostgreSQL remains unverified and CI is not configured.
 
-Next recommended step: build the polished product UI and file-first ZIP upload → profile → visible static pipeline/results flow. Swagger is API documentation only. Do not prioritize or require a runtime adapter for static file audits; add further static checks only for a demonstrated package need. Behavioral evaluation and optional adapters come later, with explicit safe-execution boundaries. Keep the API bound to localhost; its shared key is provisional local development authentication, not production security.
+Next recommended step: an Agent Card with deterministic risk classification (functional spec §7) computed from the uploaded manifest and shown in the UI. Swagger is API documentation only. Do not prioritize or require a runtime adapter for static file audits; add further static checks only for a demonstrated package need. Behavioral evaluation and optional adapters come later, with explicit safe-execution boundaries. Keep the API bound to localhost; its shared key is provisional local development authentication, not production security.

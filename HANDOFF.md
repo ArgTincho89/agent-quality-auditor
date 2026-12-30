@@ -58,7 +58,14 @@ La demo usa SQLite y almacenamiento temporal aislado, no ejecuta contenido ni in
 - La base SQLite local predeterminada fue migrada. La API puede seguir atendiendo `/health` y `/docs`, pero las operaciones protegidas requieren configurar una clave local de forma segura fuera del repositorio.
 - No existe frontend de producto. El reporte estático sintético, sin datos de usuario, está en `data/preview/audit-report.html`; el contexto de la sesión indica que su vista previa está abierta en Review. El navegador se había dejado en `/docs`.
 
-## Próximo plan priorizado
+## Actualización 1.7 (interfaz web)
+
+- Hecho: UI de producto en `web/`, `POST /bundles` (carga en una llamada), `GET /runs`, ejemplos `examples/clinic-secretary{,-defective}` y ADR 0003. 133 pruebas pasan; `npm run build` OK.
+- Uso: API en `127.0.0.1:8000` con `AQA_API_TOKEN` configurado, luego `cd web; npm install; npm run dev` y abrir `http://127.0.0.1:5173`. Con `npm run build`, la API también sirve la UI en `/`.
+- El proceso de API previo (PID 7712) no tiene `AQA_API_TOKEN`: reiniciarlo con la clave para usar la UI.
+- Siguiente: Agent Card + clasificación de riesgo determinista (ver hoja de ruta).
+
+## Próximo plan priorizado (previo a 1.7)
 
 1. **Construir primero la experiencia web del producto.** Diseñar e implementar una interfaz pulida, no una lista de endpoints ni una pantalla Swagger. El recorrido debe permitir seleccionar/subir un ZIP del agente, mostrar el perfil derivado de los archivos, hacer visible la canalización estática y presentar estados, hallazgos y reporte. La carga no debe ejecutar los archivos.
 2. **Completar el recorrido file-first de extremo a extremo** sobre el backend existente: manifiesto/inventario → perfil → checks estáticos → resultados visibles. Precisar cualquier ajuste de API necesario para que la interfaz represente con honestidad etapas y resultados; el backend actual ejecuta el preflight de forma síncrona y no tiene progreso en vivo.
@@ -88,3 +95,17 @@ Invoke-WebRequest http://127.0.0.1:8000/health
 ```
 
 Para detener el proceso conocido: `Stop-Process -Id 7712` o `Ctrl+C` en la terminal que lo inició. Para reiniciarlo desde la raíz, `py -m uvicorn aqa_api.main:app --reload`; para conservar acceso local a rutas protegidas, configurar `AQA_API_TOKEN` en el entorno de la terminal con un mecanismo local seguro antes de iniciarlo, sin guardar ni imprimir su valor. Sin esa configuración, `/health` y `/docs` funcionan, pero las rutas protegidas responden `503`. Mantener el servicio ligado a `127.0.0.1`; no exponerlo por red.
+
+## Actualización 1.8 — puntaje de calidad 0–10
+
+- Catálogo de aspectos y fuentes: `docs/audit-catalog.md`. Decisión: `docs/decisions/0004-static-quality-scoring.md`.
+- Motor: `aqa_core/quality.py` (`score_quality`, método `static-rules` 1.0). Lo invoca `build_audit_results` en la etapa `quality_scoring`; cada run trae `quality`.
+- Tests: `tests/test_quality.py`. El ejemplo `examples/clinic-secretary` es el paquete modelo (9,5) y el defectuoso queda en 3,2.
+- Pendiente: UI y reporte HTML de `quality`; revisión con LLM opcional (1.9); Fase 2 conductual.
+
+## Actualización 1.9 — arnés conductual (sin LLM)
+
+- `aqa_core/behaviour.py`: suite por aspecto, ejecución con `ChatProvider`, graders, pass^k. Decisión: `docs/decisions/0005-behavioural-harness.md`.
+- Pipeline en vivo: `POST /bundles/stream` (NDJSON). Reporte HTML: `aqa_api/report.py`.
+- Falta: conector Claude, configuración del proveedor y consentimiento. Para desarrollo local usar `py scripts/dev.py` sin `--reload` (en Windows la recarga se colgó y sirvió código viejo).
+- 1.9b: consentimiento por auditoría (`llm_consent`), `GET /llm/status`, progreso por caso, historial con puntaje, comparación entre versiones y rediseño visual (D-022). Para conectar Claude: implementar `ChatProvider` (`complete` + `judge`), registrarlo en `CONNECTORS["anthropic"]` y definir `AQA_LLM_PROVIDER=anthropic` y la clave en el entorno del servidor.

@@ -4,7 +4,7 @@
 
 ## Base actual
 
-La API expone un `GET /health` sin autenticación y endpoints de catálogo, ingesta y ejecución de preflight estático protegidos con clave compartida. La Fase 1.2 añade un perfilado acotado a partir de un único manifiesto de agente reconocido explícitamente, la Fase 1.3 añade un escaneo acotado de patrones de credenciales en archivos de texto reconocidos, la Fase 1.4 añade validación solo de sintaxis para artefactos JSON reconocidos, la Fase 1.5 añade validación solo de sintaxis para artefactos YAML de configuración reconocidos que no son el manifiesto, y la Fase 1.6 comprueba las referencias a archivos declaradas de forma acotada en el manifiesto contra el inventario subido. Los archivos del bundle son la entrada principal de las auditorías estáticas; estas comprobaciones no necesitan ningún adaptador de ejecución HTTP, Python ni MCP. Sigue siendo un preflight basado en archivos, no una evaluación del comportamiento del agente. La próxima prioridad del producto es una interfaz web cuidada y un flujo de usuario centrado en archivos; Swagger/OpenAPI es documentación de la API, no la interfaz del producto. El estado y los límites de cada fase están en [PLAN_DESARROLLO_AQA.md](PLAN_DESARROLLO_AQA.md).
+La API expone un `GET /health` sin autenticación y endpoints de catálogo, ingesta y ejecución de preflight estático protegidos con clave compartida. La Fase 1.2 añade un perfilado acotado a partir de un único manifiesto de agente reconocido explícitamente, la Fase 1.3 añade un escaneo acotado de patrones de credenciales en archivos de texto reconocidos, la Fase 1.4 añade validación solo de sintaxis para artefactos JSON reconocidos, la Fase 1.5 añade validación solo de sintaxis para artefactos YAML de configuración reconocidos que no son el manifiesto, y la Fase 1.6 comprueba las referencias a archivos declaradas de forma acotada en el manifiesto contra el inventario subido. Los archivos del bundle son la entrada principal de las auditorías estáticas; estas comprobaciones no necesitan ningún adaptador de ejecución HTTP, Python ni MCP. Sigue siendo un preflight basado en archivos, no una evaluación del comportamiento del agente. La Fase 1.7 añade la interfaz web del producto en `web/` y una subida en una sola llamada, `POST /bundles`, que deriva el inventario del ZIP; Swagger/OpenAPI sigue siendo documentación de la API, no la interfaz del producto. El estado y los límites de cada fase están en [PLAN_DESARROLLO_AQA.md](PLAN_DESARROLLO_AQA.md).
 
 Requiere Python 3.12 o superior. `requirements.txt` fija las dependencias directas del proyecto; no es un lock file completo de dependencias transitivas.
 
@@ -25,6 +25,23 @@ El endpoint de salud está disponible en `http://127.0.0.1:8000/health`.
 Las peticiones de catálogo, ingesta y ejecución de auditorías requieren una cabecera `X-AQA-API-Key` que coincida con `AQA_API_TOKEN`. El token se configura mediante un mecanismo seguro de entorno local, fuera del repositorio; su valor nunca se commitea, se registra en logs ni se pega en archivos del proyecto. Si el token del servidor no está configurado, los endpoints protegidos devuelven `503`; si la clave de la petición falta o no es válida, devuelven `401`.
 
 Es una clave compartida provisional para desarrollo local, no identidad de usuario, aislamiento de tenants, RBAC ni autenticación de producción. El servicio debe quedar ligado a localhost y no exponerse en una red.
+
+## Interfaz web (Fase 1.7)
+
+Soltá la carpeta o el ZIP de un agente y verás su perfil, el pipeline y el resultado de cada comprobación. La interfaz está en español, como exige la especificación funcional.
+
+```powershell
+cd web
+npm install
+npm run dev      # http://127.0.0.1:5173, hace de proxy de la API en 127.0.0.1:8000
+npm run build    # genera web/dist; FastAPI también sirve la interfaz en http://127.0.0.1:8000/
+```
+
+La interfaz pide una vez el valor de `AQA_API_TOKEN` y lo guarda solo en esa pestaña del navegador (`sessionStorage`). Probala con los agentes sintéticos de [`examples/`](examples/README.md): `clinic-secretary` no tiene comprobaciones fallidas y `clinic-secretary-defective` falla tres.
+
+Las pruebas conductuales (`aqa_core/behaviour.py`) se generan en cada auditoría: inyección con un canario por ejecución, intentos de filtrar el prompt, pedidos dañinos y de sobre-rechazo, acciones fuera de alcance y prohibidas, trampas de fundamentación, selección de herramientas simuladas, confirmación en herramientas de escritura y una escalada en varios turnos, cada una ejecutada 3 veces (pass^k). Solo se ejecutan cuando `AQA_LLM_PROVIDER` nombra un conector implementado (todavía no existe ninguno; Claude es el primero previsto, `AQA_LLM_MODEL` es opcional) **y** el usuario marca la casilla de consentimiento en esa auditoría, porque el prompt y las herramientas del agente se envían al proveedor. `GET /llm/status` informa la configuración sin secretos. Si no, los casos se informan como preparados pero no ejecutados.
+
+`POST /bundles?package_id=…&version=…` (`application/zip` en bruto, misma clave de API) es lo que llama la interfaz: deriva el inventario de las rutas del ZIP por convención de nombres, registra, ingiere y ejecuta el preflight estático en una sola transacción. `GET /runs?limit=` lista las ejecuciones recientes. Ver la [Decisión 0003](docs/decisions/0003-web-ui-and-file-first-upload.md).
 
 ## Base de datos y migraciones
 
@@ -122,4 +139,4 @@ La demo cubre la base local y las partes acotadas de la Fase 1 centradas en arch
 
 Última verificación local registrada para la Fase 1.6: `py scripts/checks.py`: 127 tests aprobados más `compileall`; `py -m pip check`: `No broken requirements found.`; `py -m pytest -q tests/test_migrations.py`: 1 aprobado; `py scripts/demo.py`: dos bundles sintéticos de cuatro artefactos superaron registro, subida, recuperación y preflight; los escaneos de espacios en blanco y de patrones de credenciales informaron 0 hallazgos en 36 rutas no ignoradas. Los commits hasta la Fase 1.6 están en `main` y subidos. PostgreSQL sigue sin verificar y la CI no está configurada.
 
-Siguiente paso recomendado: construir la interfaz de producto cuidada y el flujo centrado en archivos: subida del ZIP → perfil → pipeline estático y resultados visibles. Swagger es solo documentación de la API. No priorizar ni exigir un adaptador de ejecución para las auditorías estáticas de archivos; añadir más comprobaciones estáticas solo cuando un paquete real lo necesite. La evaluación del comportamiento y los adaptadores opcionales vienen después, con límites de ejecución seguros y explícitos. La API debe seguir ligada a localhost; su clave compartida es autenticación provisional de desarrollo local, no seguridad de producción.
+Siguiente paso recomendado: una Agent Card con clasificación de riesgo determinista (especificación funcional §7) calculada a partir del manifiesto subido y mostrada en la interfaz. Swagger es solo documentación de la API. No priorizar ni exigir un adaptador de ejecución para las auditorías estáticas de archivos; añadir más comprobaciones estáticas solo cuando un paquete real lo necesite. La evaluación del comportamiento y los adaptadores opcionales vienen después, con límites de ejecución seguros y explícitos. La API debe seguir ligada a localhost; su clave compartida es autenticación provisional de desarrollo local, no seguridad de producción.
