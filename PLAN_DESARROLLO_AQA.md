@@ -186,6 +186,8 @@ AQA informará evaluaciones técnicas internas de pruebas ejecutadas y evidencia
 
 ## Próxima unidad de trabajo
 
+**Cierre 2026-12-30:** progreso estimado ~55 % (Fase 0 100 %, Fase 1 ~85 %, Fase 2 ~20 %, Fase 3 0 %). Orden para la próxima sesión, detallado en `HANDOFF.md`: (1) confirmar push de los 7 commits; (2) conector Claude (`ChatProvider` en `CONNECTORS["anthropic"]`, límites de tokens/tiempo/costo, tests con cliente simulado); (3) ajustar graders con respuestas reales; (4) revisión con LLM (método L); (5) Agent Card editable y demo del gate de Fase 1.
+
 **Actualización 1.9:** arnés conductual listo sin conector. Siguiente unidad: conector Claude que implemente `ChatProvider` (requiere clave de API de Anthropic y consentimiento para enviar los archivos del agente), configuración del proveedor en la app y ejecución en segundo plano con progreso por caso.
 
 **Actualización 1.8:** puntaje estático 0–10 entregado en backend. Siguiente: mostrar `quality` en la UI y en el reporte HTML; después, slice 1.9 de revisión con LLM opcional (consentimiento explícito, credenciales enmascaradas) para los criterios de confianza baja; luego Fase 2 conductual (adaptador, herramientas simuladas, graders) para el grupo D.
